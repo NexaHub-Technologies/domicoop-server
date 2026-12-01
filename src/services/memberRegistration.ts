@@ -1,5 +1,6 @@
-import { supabase, supabaseAuth } from "@/lib/supabase";
 import { waitUntil } from "@vercel/functions";
+import { AuthError, createUser, deleteUser, provisionAccount } from "@/lib/auth";
+import { defined, isUniqueViolation, sql } from "@/lib/db";
 import { paystack } from "@/lib/paystack";
 import { NotificationService } from "@/services/notificationService";
 import {
@@ -82,11 +83,7 @@ async function verifyRegistrationPayment(
 }> {
   // Cheap pre-check for a clean 409. transactions.paystack_ref is UNIQUE, so
   // the insert further down is the real guard against a concurrent replay.
-  const { data: existing } = await supabase
-    .from("transactions")
-    .select("id")
-    .eq("paystack_ref", reference)
-    .maybeSingle();
+  const [existing] = await sql`SELECT id FROM transactions WHERE paystack_ref = ${reference}`;
 
   if (existing) {
     throw new RegistrationError(
@@ -159,12 +156,14 @@ export async function precheckApplication(input: {
 
   const email = input.email.trim().toLowerCase();
 
-  const [member, admin] = await Promise.all([
-    supabase.from("profiles").select("id").ilike("email", email).maybeSingle(),
-    supabase.from("admin_profiles").select("id").ilike("email", email).maybeSingle(),
-  ]);
+  const [inUse] = await sql`
+    SELECT 1 FROM profiles WHERE lower(email) = ${email}
+    UNION ALL
+    SELECT 1 FROM admin_profiles WHERE lower(email) = ${email}
+    LIMIT 1
+  `;
 
-  if (member.data || admin.data) {
+  if (inUse) {
     throw new RegistrationError(
       409,
       "email_in_use",
@@ -196,10 +195,14 @@ export const signedSignatureUrl = signedDocumentUrl;
  * Turn a paid application into a pending member account.
  *
  * Order matters. Everything that can reject the applicant runs BEFORE the
- * account exists (window open, payment verified, reference unused), and
- * everything after `signUp` is best-effort: the money has already moved, so a
- * failed notification must never cost someone their membership. Failures past
- * that point are logged loudly for reconciliation instead.
+ * account exists (window open, payment verified, reference unused).
+ *
+ * The profile, the registration stamp and the ledger row are written in one
+ * transaction. If any of them fails, the new login is deleted again and the
+ * payment reference stays unused, so the applicant can retry with the same
+ * reference instead of ending up with a half-made account. The ledger row's
+ * UNIQUE paystack_ref is what stops two concurrent registrations from
+ * spending one payment. Everything after that (notifications) is best-effort.
  */
 export async function registerMember(
   application: MembershipApplication,
@@ -211,14 +214,33 @@ export async function registerMember(
     assertSubscriptionInRange(application.monthly_subscription, window);
   }
 
-  // handle_new_user() reads these off raw_user_meta_data and writes the
-  // profiles row. It deliberately does NOT set the registration_* columns —
-  // user metadata is client-supplied, and those columns are what say "paid".
-  const { data, error } = await supabaseAuth.auth.signUp({
-    email: application.email,
-    password: application.password,
-    options: {
-      data: {
+  let user;
+  try {
+    user = await createUser({
+      email: application.email,
+      password: application.password,
+      name: application.full_name,
+    });
+  } catch (error) {
+    throw new RegistrationError(
+      400,
+      "signup_failed",
+      error instanceof AuthError ? error.message : "Could not create the account.",
+    );
+  }
+
+  const userId = user.id;
+
+  const signaturePath = application.signature
+    ? await uploadSignature(`signatures/${userId}.png`, application.signature)
+    : null;
+
+  try {
+    await sql.begin(async (tx) => {
+      // The MEM form fields. provision_account() deliberately does NOT set
+      // the registration_* columns from them: they are client-supplied, and
+      // those columns are what say "paid".
+      await provisionAccount(tx, user, "member", {
         full_name: application.full_name,
         phone: application.phone,
         address: application.address,
@@ -236,69 +258,65 @@ export async function registerMember(
         type_of_business: application.type_of_business,
         referred_by: application.referred_by,
         monthly_subscription: application.monthly_subscription,
-      },
-    },
-  });
+      });
 
-  if (error || !data.user) {
+      // Stamping the window is also what makes
+      // count_registration_application() bump applications_count.
+      await tx`
+        UPDATE profiles SET ${tx(
+          defined({
+            registration_window_id: window.id,
+            registration_fee_paid: true,
+            registration_ref: application.payment_reference,
+            registration_paid_at: payment.paidAt,
+            signature_url: signaturePath ?? undefined,
+          }),
+        )}
+        WHERE id = ${userId}
+      `;
+
+      await tx`
+        INSERT INTO transactions ${tx({
+          paystack_ref: application.payment_reference,
+          member_id: userId,
+          // transactions.amount is kobo: it mirrors Paystack's raw ledger,
+          // unlike contributions.amount, which is whole Naira. See
+          // docs/currency-contract.md.
+          amount: payment.amountKobo,
+          type: "registration",
+          status: "success",
+          channel: payment.channel,
+          description: `Membership registration — ${window.name}`,
+          metadata: tx.json({
+            purpose: "registration",
+            window_id: window.id,
+            window_name: window.name,
+            registration_fee: Number(window.registration_fee),
+            social_fee: Number(window.social_fee),
+            amount_naira: payment.amountNaira,
+          }),
+        })}
+      `;
+    });
+  } catch (error) {
+    await deleteUser(userId).catch((err) =>
+      console.error(`[Registration] Could not remove login ${userId} after a failed registration:`, err),
+    );
+    if (isUniqueViolation(error, "transactions_paystack_ref_key")) {
+      throw new RegistrationError(
+        409,
+        "reference_already_used",
+        "This payment reference has already been used for a registration.",
+      );
+    }
+    console.error(
+      `[Registration] PAID BUT NOT REGISTERED — ref ${application.payment_reference}:`,
+      error,
+    );
     throw new RegistrationError(
-      400,
-      "signup_failed",
-      error?.message ?? "Could not create the account.",
-    );
-  }
-
-  const userId = data.user.id;
-
-  const signaturePath = application.signature
-    ? await uploadSignature(`signatures/${userId}.png`, application.signature)
-    : null;
-
-  // Service-role write: these columns are blocked for end users by
-  // protect_profile_columns(). Stamping the window here is also what makes
-  // count_registration_application() bump applications_count.
-  const { error: stampError } = await supabase
-    .from("profiles")
-    .update({
-      registration_window_id: window.id,
-      registration_fee_paid: true,
-      registration_ref: application.payment_reference,
-      registration_paid_at: payment.paidAt,
-      ...(signaturePath ? { signature_url: signaturePath } : {}),
-    })
-    .eq("id", userId);
-
-  if (stampError) {
-    console.error(
-      `[Registration] PAID BUT UNSTAMPED — user ${userId}, ref ${application.payment_reference}: ${stampError.message}`,
-    );
-  }
-
-  // Unique paystack_ref is the idempotency gate for a concurrent replay.
-  const { error: txError } = await supabase.from("transactions").insert({
-    paystack_ref: application.payment_reference,
-    member_id: userId,
-    // transactions.amount is kobo — it mirrors Paystack's raw ledger, unlike
-    // contributions.amount which was normalised to Naira. See
-    // 20260705075811_normalize_contributions_amount_to_naira.sql.
-    amount: payment.amountKobo,
-    type: "registration",
-    status: "success",
-    channel: payment.channel,
-    description: `Membership registration — ${window.name}`,
-    metadata: {
-      purpose: "registration",
-      window_id: window.id,
-      window_name: window.name,
-      registration_fee: Number(window.registration_fee),
-      social_fee: Number(window.social_fee),
-      amount_naira: payment.amountNaira,
-    },
-  });
-
-  if (txError) {
-    console.error(
-      `[Registration] Ledger insert failed — user ${userId}, ref ${application.payment_reference}: ${txError.message}`,
+      500,
+      "registration_failed",
+      `Your payment was received but we could not finish creating your account. Try again with the same payment reference, or contact support. Reference: ${application.payment_reference}`,
     );
   }
 
@@ -325,7 +343,7 @@ export async function registerMember(
   return {
     message: "Registration successful. Your application is pending admin approval.",
     user_id: userId,
-    email: data.user.email!,
+    email: user.email,
     member_status: "pending",
   };
 }

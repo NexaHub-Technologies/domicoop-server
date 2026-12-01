@@ -1,6 +1,6 @@
 import Elysia from "elysia";
 import { authenticate } from "@/middleware/authenticate";
-import { supabase } from "@/lib/supabase";
+import { sql } from "@/lib/db";
 
 export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
   .use(authenticate)
@@ -11,59 +11,57 @@ export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
     const currentYear = new Date().getFullYear();
     const currentMonth = `${currentYear}-${String(new Date().getMonth() + 1).padStart(2, "0")}`;
 
-    const [profile, contributions, activeLoan, recentTxns, announcements] = await Promise.all([
-      supabase
-        .from("profiles")
-        .select("full_name, member_no, status, avatar_url")
-        .eq("id", userId!)
-        .single(),
+    const [[profile], contributions, [activeLoan], recentTxns, announcements] =
+      await Promise.all([
+        sql`
+          SELECT full_name, member_no, status, avatar_url FROM profiles WHERE id = ${userId!}
+        `,
+        sql<
+          {
+            amount: number;
+            shares: number | null;
+            social: number | null;
+            savings: number | null;
+            deposit: number | null;
+            month: string;
+          }[]
+        >`
+          SELECT amount, shares, social, savings, deposit, month
+            FROM contributions
+           WHERE member_id = ${userId!} AND year = ${currentYear} AND payment_status = 'success'
+        `,
+        sql`
+          SELECT id, amount_approved, balance, monthly_repayment, status, due_date
+            FROM loans
+           WHERE member_id = ${userId!} AND status IN ('disbursed', 'repaying')
+           ORDER BY created_at DESC
+           LIMIT 1
+        `,
+        sql`
+          SELECT id, amount, type, status, created_at, description
+            FROM transactions
+           WHERE member_id = ${userId!} AND status = 'success'
+           ORDER BY created_at DESC
+           LIMIT 5
+        `,
+        sql`
+          SELECT id, title, body, created_at
+            FROM announcements
+           WHERE published
+           ORDER BY created_at DESC
+           LIMIT 3
+        `,
+      ]);
 
-      supabase
-        .from("contributions")
-        .select("amount, shares, social, savings, deposit, month")
-        .eq("member_id", userId!)
-        .eq("year", currentYear)
-        .eq("payment_status", "success"),
-
-      supabase
-        .from("loans")
-        .select("id, amount_approved, balance, monthly_repayment, status, due_date")
-        .eq("member_id", userId!)
-        .in("status", ["disbursed", "repaying"])
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-
-      supabase
-        .from("transactions")
-        .select("id, amount, type, status, created_at, description")
-        .eq("member_id", userId!)
-        .eq("status", "success")
-        .order("created_at", { ascending: false })
-        .limit(5),
-
-      supabase
-        .from("announcements")
-        .select("id, title, body, created_at")
-        .eq("published", true)
-        .order("created_at", { ascending: false })
-        .limit(3),
-    ]);
-
-    const totalContributions =
-      contributions.data?.reduce((s, c) => s + Number(c.amount), 0) ?? 0;
-    const totalSavings =
-      contributions.data?.reduce((s, c) => s + Number(c.savings ?? 0), 0) ?? 0;
-    const totalShares =
-      contributions.data?.reduce((s, c) => s + Number(c.shares ?? 0), 0) ?? 0;
-    const totalSocial =
-      contributions.data?.reduce((s, c) => s + Number(c.social ?? 0), 0) ?? 0;
-    const totalDeposit =
-      contributions.data?.reduce((s, c) => s + Number(c.deposit ?? 0), 0) ?? 0;
-    const paidThisMonth = contributions.data?.some((c) => c.month === currentMonth) ?? false;
+    const totalContributions = contributions.reduce((s, c) => s + Number(c.amount), 0);
+    const totalSavings = contributions.reduce((s, c) => s + Number(c.savings ?? 0), 0);
+    const totalShares = contributions.reduce((s, c) => s + Number(c.shares ?? 0), 0);
+    const totalSocial = contributions.reduce((s, c) => s + Number(c.social ?? 0), 0);
+    const totalDeposit = contributions.reduce((s, c) => s + Number(c.deposit ?? 0), 0);
+    const paidThisMonth = contributions.some((c) => c.month === currentMonth);
 
     return {
-      member: profile.data,
+      member: profile ?? null,
       total_contributions: totalContributions,
       total_savings: totalSavings,
       total_shares: totalShares,
@@ -71,8 +69,8 @@ export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
       total_deposit: totalDeposit,
       paid_this_month: paidThisMonth,
       current_month: currentMonth,
-      active_loan: activeLoan.data,
-      recent_transactions: recentTxns.data,
-      announcements: announcements.data,
+      active_loan: activeLoan ?? null,
+      recent_transactions: recentTxns,
+      announcements,
     };
   });

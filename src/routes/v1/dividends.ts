@@ -1,7 +1,7 @@
 import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
-import { supabase } from "@/lib/supabase";
+import { sql } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { distributeDividends } from "@/services/dividendDistribution";
 
@@ -14,12 +14,14 @@ export const dividendRoutes = new Elysia({ prefix: "/dividends" })
     "/",
     async ({ query }) => {
       const year = query.year ?? new Date().getFullYear();
-      const { data, error } = await supabase
-        .from("dividends")
-        .select("*, profiles(full_name, member_no)")
-        .eq("year", year)
-        .order("created_at", { ascending: false });
-      if (error) throw new Error(error.message);
+      const data = await sql`
+        SELECT d.*,
+               (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
+                  FROM profiles p WHERE p.id = d.member_id) AS profiles
+          FROM dividends d
+         WHERE d.year = ${year}
+         ORDER BY d.created_at DESC
+      `;
       return { data, total: null };
     },
     { query: t.Partial(t.Object({ year: t.Numeric() })) },
@@ -29,24 +31,22 @@ export const dividendRoutes = new Elysia({ prefix: "/dividends" })
   .post(
     "/preview",
     async ({ body }) => {
-      const { data: activeMembers } = await supabase
-        .from("profiles")
-        .select("id, full_name, member_no")
-        .eq("status", "active");
+      const activeMembers = await sql<
+        { id: string; full_name: string; member_no: string | null }[]
+      >`SELECT id, full_name, member_no FROM profiles WHERE status = 'active'`;
 
-      if (!activeMembers?.length) throw new Error("No active members found");
+      if (!activeMembers.length) throw new Error("No active members found");
 
       // Calculate total verified contributions for the year
-      const { data: contributions } = await supabase
-        .from("contributions")
-        .select("member_id, amount")
-        .eq("year", body.year)
-        .eq("payment_status", "success");
+      const contributions = await sql<{ member_id: string; amount: number }[]>`
+        SELECT member_id, amount FROM contributions
+         WHERE year = ${body.year} AND payment_status = 'success'
+      `;
 
       // Aggregate contributions per member
       const memberTotals: Record<string, number> = {};
       let grandTotal = 0;
-      contributions?.forEach((c) => {
+      contributions.forEach((c) => {
         const amt = Number(c.amount);
         memberTotals[c.member_id] = (memberTotals[c.member_id] ?? 0) + amt;
         grandTotal += amt;

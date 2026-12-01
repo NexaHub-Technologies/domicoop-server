@@ -1,4 +1,4 @@
-import { supabase } from "@/lib/supabase";
+import { sql } from "@/lib/db";
 import { paystack } from "@/lib/paystack";
 import { NotificationService } from "@/services/notificationService";
 
@@ -56,37 +56,46 @@ export interface LoanWithProfile {
   };
 }
 
-export async function disburseLoan(loanId: string): Promise<DisbursementResponse> {
-  const { data: loan, error: loanError } = await supabase
-    .from("loans")
-    .select(
-      `
-      id,
-      member_id,
-      amount_approved,
-      interest_rate,
-      tenure_months,
-      monthly_repayment,
-      balance,
-      status,
-      paystack_transfer_ref,
-      profiles (
-        id,
-        full_name,
-        bank_account,
-        bank_code,
-        bank_name
-      )
-    `,
-    )
-    .eq("id", loanId)
-    .single();
+/** The loan and the member's bank details, shaped like the PostgREST embed it replaces. */
+async function loadLoanWithProfile(loanId: string): Promise<LoanWithProfile | null> {
+  const [loan] = await sql<LoanWithProfile[]>`
+    SELECT l.id, l.member_id, l.amount_approved, l.interest_rate, l.tenure_months,
+           l.monthly_repayment, l.balance, l.status, l.paystack_transfer_ref, l.transfer_code,
+           json_build_object(
+             'id', p.id,
+             'full_name', p.full_name,
+             'bank_account', p.bank_account,
+             'bank_code', p.bank_code,
+             'bank_name', p.bank_name
+           ) AS profiles
+      FROM loans l
+      JOIN profiles p ON p.id = l.member_id
+     WHERE l.id = ${loanId}
+  `;
+  return loan ?? null;
+}
 
-  if (loanError || !loan) {
-    throw new Error(`Loan not found: ${loanError?.message}`);
+/**
+ * Write loan columns without throwing. These writes record what already
+ * happened at Paystack, so a failed write must not turn a sent transfer into
+ * a "failed" disbursement. It is logged for reconciliation instead.
+ */
+async function updateLoan(loanId: string, fields: Record<string, string | null>): Promise<void> {
+  try {
+    await sql`UPDATE loans SET ${sql(fields)}, updated_at = now() WHERE id = ${loanId}`;
+  } catch (error) {
+    console.error(
+      `[Disbursement] Could not record ${JSON.stringify(fields)} on loan ${loanId}:`,
+      error,
+    );
   }
+}
 
-  const typedLoan = loan as unknown as LoanWithProfile;
+export async function disburseLoan(loanId: string): Promise<DisbursementResponse> {
+  const typedLoan = await loadLoanWithProfile(loanId);
+  if (!typedLoan) {
+    throw new Error("Loan not found");
+  }
   const member = typedLoan.profiles;
 
   if (!member.bank_account || !member.bank_code) {
@@ -175,17 +184,13 @@ export async function disburseLoan(loanId: string): Promise<DisbursementResponse
     });
 
     if (transfer.status === "success") {
-      await supabase
-        .from("loans")
-        .update({
-          status: "disbursed",
-          paystack_transfer_ref: reference,
-          recipient_code: recipient.recipient_code,
-          transfer_code: transfer.transfer_code,
-          disbursed_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        } as any)
-        .eq("id", loanId);
+      await updateLoan(loanId, {
+        status: "disbursed",
+        paystack_transfer_ref: reference,
+        recipient_code: recipient.recipient_code,
+        transfer_code: transfer.transfer_code,
+        disbursed_at: new Date().toISOString(),
+      });
 
       await sendDisbursementSuccessNotification(typedLoan);
 
@@ -209,15 +214,11 @@ export async function disburseLoan(loanId: string): Promise<DisbursementResponse
     // pending / otp / received: the transfer is still moving. Record the
     // reference so retries reconcile instead of duplicating, and leave the
     // loan approved until the webhook confirms.
-    await supabase
-      .from("loans")
-      .update({
-        paystack_transfer_ref: reference,
-        recipient_code: recipient.recipient_code,
-        transfer_code: transfer.transfer_code,
-        updated_at: new Date().toISOString(),
-      } as any)
-      .eq("id", loanId);
+    await updateLoan(loanId, {
+      paystack_transfer_ref: reference,
+      recipient_code: recipient.recipient_code,
+      transfer_code: transfer.transfer_code,
+    });
 
     return {
       result: DisbursementResult.PendingOTP,
@@ -228,13 +229,7 @@ export async function disburseLoan(loanId: string): Promise<DisbursementResponse
   } catch (error) {
     console.error("Disbursement error:", error);
 
-    await supabase
-      .from("loans")
-      .update({
-        status: "disbursement_failed",
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", loanId);
+    await updateLoan(loanId, { status: "disbursement_failed" });
 
     await sendDisbursementFailedNotification(typedLoan);
 
@@ -255,37 +250,10 @@ export async function finalizeDisbursementOtp(
   loanId: string,
   otp: string,
 ): Promise<DisbursementResponse> {
-  const { data: loan, error: loanError } = await supabase
-    .from("loans")
-    .select(
-      `
-      id,
-      member_id,
-      amount_approved,
-      interest_rate,
-      tenure_months,
-      monthly_repayment,
-      balance,
-      status,
-      paystack_transfer_ref,
-      transfer_code,
-      profiles (
-        id,
-        full_name,
-        bank_account,
-        bank_code,
-        bank_name
-      )
-    `,
-    )
-    .eq("id", loanId)
-    .single();
-
-  if (loanError || !loan) {
+  const typedLoan = await loadLoanWithProfile(loanId);
+  if (!typedLoan) {
     throw new Error("Loan not found");
   }
-
-  const typedLoan = loan as unknown as LoanWithProfile;
 
   if (typedLoan.status !== "approved") {
     throw new Error(
@@ -312,10 +280,7 @@ export async function finalizeDisbursementOtp(
       );
     }
     transferCode = current.transfer_code;
-    await supabase
-      .from("loans")
-      .update({ transfer_code: transferCode } as any)
-      .eq("id", loanId);
+    await updateLoan(loanId, { transfer_code: transferCode });
   }
 
   let finalized;
@@ -367,37 +332,10 @@ export async function finalizeDisbursementOtp(
  * the admin must enter the newest one.
  */
 export async function resendDisbursementOtp(loanId: string): Promise<DisbursementResponse> {
-  const { data: loan, error: loanError } = await supabase
-    .from("loans")
-    .select(
-      `
-      id,
-      member_id,
-      amount_approved,
-      interest_rate,
-      tenure_months,
-      monthly_repayment,
-      balance,
-      status,
-      paystack_transfer_ref,
-      transfer_code,
-      profiles (
-        id,
-        full_name,
-        bank_account,
-        bank_code,
-        bank_name
-      )
-    `,
-    )
-    .eq("id", loanId)
-    .single();
-
-  if (loanError || !loan) {
+  const typedLoan = await loadLoanWithProfile(loanId);
+  if (!typedLoan) {
     throw new Error("Loan not found");
   }
-
-  const typedLoan = loan as unknown as LoanWithProfile;
 
   if (typedLoan.status !== "approved") {
     throw new Error(
@@ -423,10 +361,7 @@ export async function resendDisbursementOtp(loanId: string): Promise<Disbursemen
 
   const transferCode = typedLoan.transfer_code ?? current.transfer_code;
   if (!typedLoan.transfer_code && transferCode) {
-    await supabase
-      .from("loans")
-      .update({ transfer_code: transferCode } as any)
-      .eq("id", loanId);
+    await updateLoan(loanId, { transfer_code: transferCode });
   }
 
   await paystack.resendTransferOtp(transferCode);
@@ -438,20 +373,14 @@ export async function resendDisbursementOtp(loanId: string): Promise<Disbursemen
   };
 }
 
-/** Record a conclusively successful transfer: disbursed + stamped + notified. */async function completeDisbursement(
+/** Record a conclusively successful transfer: disbursed + stamped + notified. */
+async function completeDisbursement(
   loanId: string,
   loan: LoanWithProfile,
 ): Promise<DisbursementResponse> {
   const now = new Date().toISOString();
 
-  await supabase
-    .from("loans")
-    .update({
-      status: "disbursed",
-      disbursed_at: now,
-      updated_at: now,
-    })
-    .eq("id", loanId);
+  await updateLoan(loanId, { status: "disbursed", disbursed_at: now });
 
   await sendDisbursementSuccessNotification(loan);
 
@@ -469,13 +398,7 @@ async function failDisbursement(
   loan: LoanWithProfile,
   message: string,
 ): Promise<DisbursementResponse> {
-  await supabase
-    .from("loans")
-    .update({
-      status: "disbursement_failed",
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", loanId);
+  await updateLoan(loanId, { status: "disbursement_failed" });
 
   await sendDisbursementFailedNotification(loan);
 
@@ -552,33 +475,17 @@ async function sendDisbursementFailedNotification(loan: LoanWithProfile): Promis
 }
 
 export async function notifyLoanApproved(loanId: string): Promise<void> {
-  const { data: loan, error } = await supabase
-    .from("loans")
-    .select(
-      `
-      id,
-      member_id,
-      amount_approved,
-      interest_rate,
-      tenure_months,
-      monthly_repayment,
-      profiles (
-        id,
-        full_name,
-        bank_account,
-        bank_code,
-        bank_name
-      )
-    `,
-    )
-    .eq("id", loanId)
-    .single();
-
-  if (error || !loan) {
+  let loan: LoanWithProfile | null;
+  try {
+    loan = await loadLoanWithProfile(loanId);
+  } catch (error) {
     console.error("Failed to fetch loan for approval notification:", error);
     return;
   }
+  if (!loan) {
+    console.error(`Failed to fetch loan for approval notification: ${loanId} not found`);
+    return;
+  }
 
-  const typedLoan = loan as unknown as LoanWithProfile;
-  await sendApprovalNotification(typedLoan);
+  await sendApprovalNotification(loan);
 }

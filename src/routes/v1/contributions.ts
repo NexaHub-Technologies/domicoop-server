@@ -2,7 +2,7 @@ import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
 import { blockSuspended } from "@/middleware/blockSuspended";
-import { supabase } from "@/lib/supabase";
+import { sql, type Row } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { paginate, uuidParam } from "@/utils/validators";
 import { allocateContribution, MIN_CONTRIBUTION } from "@/services/contributionAllocation";
@@ -13,6 +13,25 @@ import {
 } from "@/services/contributionVerification";
 
 const notificationService = NotificationService.getInstance();
+
+const CONTRIBUTION_COLUMNS = [
+  "id",
+  "amount",
+  "shares",
+  "social",
+  "savings",
+  "deposit",
+  "year",
+  "month",
+  "transaction_ref",
+  "member_no",
+  "member_email",
+  "payment_method",
+  "payment_status",
+  "notes",
+  "created_at",
+  "updated_at",
+];
 
 export const contributionRoutes = new Elysia({ prefix: "/contributions" })
   .use(authenticate)
@@ -26,34 +45,50 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
       const year = query.year ?? new Date().getFullYear();
       const { from, to } = paginate(Number(query.page) || 1, Number(query.limit) || 20);
 
-      const [allContributions, successfulContributions, transactions] = await Promise.all([
-        supabase
-          .from("contributions")
-          .select(
-            "id, amount, shares, social, savings, deposit, year, month, transaction_ref, member_no, member_email, payment_method, payment_status, notes, created_at, updated_at",
-            { count: "exact" },
-          )
-          .eq("member_id", userId)
-          .order("created_at", { ascending: false })
-          .range(from, to),
-
-        supabase
-          .from("contributions")
-          .select("amount, shares, social, savings, deposit, month, year")
-          .eq("member_id", userId)
-          .eq("payment_status", "success"),
-
-        supabase
-          .from("transactions")
-          .select("id, amount, type, status, channel, description, created_at, paystack_ref", {
-            count: "exact",
-          })
-          .eq("member_id", userId)
-          .order("created_at", { ascending: false })
-          .range(from, to),
+      const limit = to - from + 1;
+      const [
+        allContributions,
+        [{ count: contributionCount }],
+        successData,
+        transactions,
+        [{ count: transactionCount }],
+      ] = await Promise.all([
+        sql`
+          SELECT ${sql(CONTRIBUTION_COLUMNS)}
+            FROM contributions
+           WHERE member_id = ${userId}
+           ORDER BY created_at DESC
+           LIMIT ${limit} OFFSET ${from}
+        `,
+        sql<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM contributions WHERE member_id = ${userId}
+        `,
+        sql<
+          {
+            amount: number;
+            shares: number | null;
+            social: number | null;
+            savings: number | null;
+            deposit: number | null;
+            month: string;
+            year: number;
+          }[]
+        >`
+          SELECT amount, shares, social, savings, deposit, month, year
+            FROM contributions
+           WHERE member_id = ${userId} AND payment_status = 'success'
+        `,
+        sql`
+          SELECT id, amount, type, status, channel, description, created_at, paystack_ref
+            FROM transactions
+           WHERE member_id = ${userId}
+           ORDER BY created_at DESC
+           LIMIT ${limit} OFFSET ${from}
+        `,
+        sql<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM transactions WHERE member_id = ${userId}
+        `,
       ]);
-
-      const successData = successfulContributions.data ?? [];
 
       // Calculate total savings balance from successful contributions only
       const totalBalance = successData.reduce((s, c) => s + Number(c.amount), 0);
@@ -76,8 +111,8 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
       }, {});
 
       return {
-        contributions: allContributions.data ?? [],
-        total_count: allContributions.count ?? 0,
+        contributions: allContributions,
+        total_count: contributionCount,
         total_balance: totalBalance,
         total_shares: totalShares,
         total_social: totalSocial,
@@ -85,8 +120,8 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
         total_deposit: totalDeposit,
         year_balance: yearBalance,
         monthly_breakdown: monthlyBreakdown,
-        transactions: transactions.data,
-        total_transactions: transactions.count,
+        transactions,
+        total_transactions: transactionCount,
         page: Number(query.page) || 1,
         limit: Number(query.limit) || 20,
       };
@@ -122,9 +157,8 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
       const storedAmount = body.amount;
       const allocation = isSuccess ? allocateContribution(body.amount) : null;
 
-      const { data, error } = await supabase
-        .from("contributions")
-        .insert({
+      const [data] = await sql<Row<"contributions">[]>`
+        INSERT INTO contributions ${sql({
           member_id: userId,
           amount: storedAmount,
           shares: allocation?.shares ?? null,
@@ -139,10 +173,9 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
           payment_method: body.payment_method ?? null,
           payment_status: body.payment_status ?? "pending",
           notes: body.notes ?? null,
-        })
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
+        })}
+        RETURNING *
+      `;
 
       if (isSuccess) {
         await notificationService.notify({
@@ -244,21 +277,27 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
   // transactions/contribution-details-info.tsx → GET /contributions/:id
   .get(
     "/:id",
-    async ({ params, userId: _userId, role }) => {
+    async ({ params, userId: _userId, role, set }) => {
       const userId = _userId!;
-      let q = supabase
-        .from("contributions")
-        .select(
-          "id, amount, shares, social, savings, deposit, year, month, transaction_ref, member_no, member_email, payment_method, payment_status, notes, created_at, updated_at, transactions(paystack_ref, channel, created_at)",
-        )
-        .eq("id", params.id);
-
-      if (role !== "admin") {
-        q = q.eq("member_id", userId);
+      const [data] = await sql`
+        SELECT ${sql(CONTRIBUTION_COLUMNS.map((c) => `c.${c}`))},
+               COALESCE((
+                 SELECT json_agg(json_build_object(
+                          'paystack_ref', t.paystack_ref,
+                          'channel', t.channel,
+                          'created_at', t.created_at
+                        ) ORDER BY t.created_at)
+                   FROM transactions t
+                  WHERE t.contribution_id = c.id
+               ), '[]'::json) AS transactions
+          FROM contributions c
+         WHERE c.id = ${params.id}
+           ${role !== "admin" ? sql`AND c.member_id = ${userId}` : sql``}
+      `;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Contribution not found");
       }
-
-      const { data, error } = await q.single();
-      if (error) throw new Error("Contribution not found");
       return data;
     },
     { params: uuidParam },
@@ -271,16 +310,25 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
     "/",
     async ({ query }) => {
       const { from, to } = paginate(query.page, query.limit);
-      let q = supabase
-        .from("contributions")
-        .select("*, profiles(full_name, member_no)", { count: "exact" })
-        .order("created_at", { ascending: false })
-        .range(from, to);
-      if (query.status) q = q.eq("payment_status", query.status);
-      if (query.member_id) q = q.eq("member_id", query.member_id);
-      if (query.year) q = q.eq("year", query.year);
-      const { data, error, count } = await q;
-      if (error) throw new Error(error.message);
+      // A function, not a shared fragment: each query gets its own copy
+      const where = () => sql`
+        WHERE true
+          ${query.status ? sql`AND c.payment_status = ${query.status}` : sql``}
+          ${query.member_id ? sql`AND c.member_id = ${query.member_id}` : sql``}
+          ${query.year ? sql`AND c.year = ${query.year}` : sql``}
+      `;
+      const [data, [{ count }]] = await Promise.all([
+        sql`
+          SELECT c.*,
+                 (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
+                    FROM profiles p WHERE p.id = c.member_id) AS profiles
+            FROM contributions c
+            ${where()}
+           ORDER BY c.created_at DESC
+           LIMIT ${to - from + 1} OFFSET ${from}
+        `,
+        sql<{ count: number }[]>`SELECT count(*)::int AS count FROM contributions c ${where()}`,
+      ]);
       return { data, total: count };
     },
     {
@@ -302,30 +350,26 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
       const userId = _userId!;
       const isSuccess = body.status === "success";
 
-      const { data: current } = await supabase
-        .from("contributions")
-        .select("amount")
-        .eq("id", params.id)
-        .single();
+      const [current] = await sql<{ amount: number }[]>`
+        SELECT amount FROM contributions WHERE id = ${params.id}
+      `;
 
       if (!current) throw new Error("Contribution not found");
 
       const allocation = isSuccess ? allocateContribution(Number(current.amount)) : null;
 
-      const { data, error } = await supabase
-        .from("contributions")
-        .update({
+      const [data] = await sql<Row<"contributions">[]>`
+        UPDATE contributions SET ${sql({
           payment_status: body.status,
           shares: allocation?.shares ?? null,
           social: allocation?.social ?? null,
           savings: allocation?.savings ?? null,
           deposit: allocation?.deposit ?? null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", params.id)
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
+        })}, updated_at = now()
+         WHERE id = ${params.id}
+        RETURNING *
+      `;
+      if (!data) throw new Error("Contribution not found");
       await writeAuditLog({
         actor_id: userId,
         action: `contribution_${body.status}`,

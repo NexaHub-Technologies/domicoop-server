@@ -6,7 +6,7 @@
  * Vercel's Bun runtime supports only Bun.serve() as an entry point, not
  * app.listen(). The wire contract is unchanged from the Elysia route:
  *
- * - Auth: the Supabase access token as `?token=` (browsers cannot set
+ * - Auth: the access token (Neon Auth JWT) as `?token=` (browsers cannot set
  *   headers on WebSocket connections) or an `Authorization: Bearer` header.
  *   401 with a plain-text reason when it is missing or invalid.
  * - On open: `{ type: "connected", timestamp, channels }`.
@@ -14,7 +14,7 @@
  * - Client messages: `{ type: "ping" }` → `{ type: "pong", timestamp }`,
  *   `{ type: "ack", id }` is logged, malformed JSON → `{ type: "error" }`.
  *
- * Delivery across instances is handled by socketHub.
+ * Delivery across instances is handled by socketHub (Postgres LISTEN/NOTIFY).
  *
  * On Vercel a connection closes when the function reaches its max duration
  * (300s by default). Clients must reconnect with backoff and resync from

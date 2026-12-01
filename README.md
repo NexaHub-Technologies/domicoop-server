@@ -5,9 +5,9 @@
 [![Bun](https://img.shields.io/badge/Bun-1.3+-black?style=flat&logo=bun)](https://bun.sh)
 [![Elysia](https://img.shields.io/badge/Elysia-1.4+-black?style=flat)](https://elysiajs.com)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue?style=flat&logo=typescript)](https://typescriptlang.org)
-[![Supabase](https://img.shields.io/badge/Supabase-2.0+-3ECF8E?style=flat&logo=supabase)](https://supabase.com)
+[![Neon](https://img.shields.io/badge/Neon-Postgres%2017-00E599?style=flat)](https://neon.com)
 
-A high-performance backend API server built with [Elysia](https://elysiajs.com) on [Bun](https://bun.sh) for the DOMICOOP (Dominion Cooperative society platform). This server serves as the single point of communication between all clients (Expo mobile app and Next.js admin portal) and all data services (Supabase and Paystack).
+A high-performance backend API server built with [Elysia](https://elysiajs.com) on [Bun](https://bun.sh) for the DOMICOOP (Dominion Cooperative society platform). This server serves as the single point of communication between all clients (Expo mobile app and Next.js admin portal) and all data services (Neon and Paystack).
 
 ## Table of Contents
 
@@ -28,7 +28,7 @@ A high-performance backend API server built with [Elysia](https://elysiajs.com) 
 ## Features
 
 ### Core Functionality
-- **Authentication & Authorization**: JWT-based auth with Supabase, role-based access control
+- **Authentication & Authorization**: JWT-based auth with Neon Auth (managed Better Auth), role-based access control
 - **Member Management**: Registration, profile management, KYC, onboarding workflow
 - **Financial Operations**:
   - Monthly contributions tracking
@@ -40,7 +40,7 @@ A high-performance backend API server built with [Elysia](https://elysiajs.com) 
 - **Admin Dashboard**: Member approval, contribution verification, loan processing, financial reports
 
 ### Key Features
-- ✅ **Two-layer security**: Elysia middleware + Supabase RLS policies
+- ✅ **Server-only data access**: clients never reach the database; authorization is enforced in Elysia middleware and route handlers
 - ✅ **Email authentication**: Secure email/password auth with verification
 - ✅ **Paystack webhook HMAC-SHA512 signature verification**
 - ✅ **Server-gated onboarding**: Tracks and enforces 3-step onboarding completion
@@ -57,8 +57,9 @@ A high-performance backend API server built with [Elysia](https://elysiajs.com) 
 | **Runtime** | [Bun](https://bun.sh) |
 | **Framework** | [Elysia](https://elysiajs.com) |
 | **Language** | [TypeScript](https://typescriptlang.org) |
-| **Database** | [Supabase](https://supabase.com) (PostgreSQL) |
-| **Auth** | Supabase Auth |
+| **Database** | [Neon](https://neon.com) (Postgres 17), via [postgres.js](https://github.com/porsager/postgres) |
+| **Auth** | Neon Auth (managed Better Auth) |
+| **File storage** | Neon Object Storage (S3-compatible, via Bun's `S3Client`) |
 | **Payments** | [Paystack](https://paystack.com) |
 | **Push Notifications** | Expo Push Notifications |
 | **API Docs** | Swagger/OpenAPI (via @elysiajs/swagger) |
@@ -66,7 +67,7 @@ A high-performance backend API server built with [Elysia](https://elysiajs.com) 
 ## Prerequisites
 
 - [Bun](https://bun.sh) v1.3.10 or higher
-- [Supabase](https://supabase.com) project
+- A [Neon](https://neon.com) project with Auth and Object Storage (see `neon.ts`), and the [Neon CLI](https://neon.com/docs/cli/install)
 - [Paystack](https://paystack.com) business account
 - [Expo](https://expo.dev) account (for push notifications)
 
@@ -86,18 +87,37 @@ bun install
 3. **Set up environment variables**:
 ```bash
 cp .env.example .env
-# Edit .env with your actual credentials
+# Edit .env with your Paystack, Expo and app settings
+
+neon link                                    # pick the project and the dev branch
+neon env pull --file .env.dev                # database, auth and storage settings
 ```
 
 ## Environment Variables
 
-Create a `.env` file in the root directory with the following variables:
+Settings are split across two files. `bun run dev` loads both, `.env.dev`
+last, so it wins:
+
+- **`.env`**: Paystack, Expo and app settings (see `.env.example`).
+- **`.env.dev`**: the Neon branch's database, auth and storage settings,
+  written by `neon env pull --file .env.dev`. Pull it again after switching
+  branches. Never commit either file.
 
 ```env
-# Supabase
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_ANON_KEY=your-anon-key
-SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+# Neon: database (from `neon env pull`)
+DATABASE_URL=postgresql://...-pooler.../domicoop?sslmode=require     # pooled, for queries
+DATABASE_URL_UNPOOLED=postgresql://.../domicoop?sslmode=require      # direct, for LISTEN and migrations
+
+# Neon Auth (from `neon env pull`)
+NEON_AUTH_BASE_URL=https://ep-....neonauth.../domicoop/auth
+NEON_AUTH_JWKS_URL=https://ep-....neonauth.../domicoop/auth/.well-known/jwks.json
+NEON_AUTH_ORIGIN=http://localhost:3000   # must be a trusted domain of the branch (see Email and auth)
+
+# Neon Object Storage (from `neon env pull`; bucket: member-documents)
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+AWS_ENDPOINT_URL_S3=https://...
+AWS_REGION=eu-central-1
 
 # Paystack
 PAYSTACK_SECRET_KEY=sk_test_xxxx
@@ -113,11 +133,17 @@ NODE_ENV=development
 API_BASE_URL=https://api.domicop.com
 CLIENT_MOBILE_ORIGIN=exp://
 CLIENT_ADMIN_ORIGIN=https://admin.domicop.com
+CRON_SECRET=random-string-of-16-or-more-characters
 ```
+
+Optional: `DATABASE_POOL_MAX` (default 5), `DATABASE_PREPARE=false` (only
+for a pooler without prepared-statement support), `WS_RELAY` (`postgres` or
+`local`, see Deployment), `REQUIRE_EMAIL_VERIFICATION`.
 
 ### Getting the Credentials
 
-- **Supabase**: Get from Project Settings → API in your Supabase dashboard
+- **Neon**: `neon env pull` writes everything above for the linked branch.
+  Storage keys are scoped to a branch and its children.
 - **Paystack**: Get from Settings → API Keys & Webhooks in your Paystack dashboard
 - **Expo**: 
   1. Go to https://expo.dev/accounts/[username]/settings/access-tokens
@@ -126,327 +152,81 @@ CLIENT_ADMIN_ORIGIN=https://admin.domicop.com
 
 ## Database Setup
 
-We now use Supabase migrations for database management. The schema includes all tables, RLS policies, triggers, and indexes.
+The schema lives in `db/migrations/`, applied in name order and recorded in
+`public.schema_migrations`:
 
-### Option 1: Using Supabase CLI (Recommended)
+- `0001_baseline.sql`: the schema as it was on Supabase (tables, indexes,
+  constraints, triggers, functions), minus Supabase-only parts: RLS
+  policies, `auth.*` references and the signup trigger. `provision_account()`
+  replaces that trigger; the server calls it after creating a login.
+- `0002_shared_rate_limits.sql`: rate-limit counters shared by all instances.
 
 ```bash
-# Link your project
-supabase link --project-ref <your-project-ref>
-
-# Push migrations
-supabase db push
+bun run db:status     # what is applied
+bun run db:migrate    # apply pending migrations (uses DATABASE_URL_UNPOOLED)
 ```
 
-### Option 2: Using Supabase SQL Editor
+Add a change as the next numbered file (`0003_...sql`). Test it on a branch
+first: `neon branches create --name my-change --parent dev`, pull that
+branch's env, migrate, test, then apply to `dev` and `main`.
 
-If you prefer manual setup, run the migration files in order:
-1. `supabase/migrations/20240601_initial_schema.sql` - Creates all tables
-2. `supabase/migrations/20240615_oauth_and_rls_setup.sql` - OAuth triggers and RLS policies
+The server connects as the database owner, so RLS is not involved:
+authorization is enforced in route handlers, and clients never reach the
+database.
 
-Or run individual SQL statements:
+### Branches
 
-### 1. Profiles Table (extends Supabase auth.users)
-```sql
-create table public.profiles (
-  id              uuid references auth.users(id) on delete cascade primary key,
-  full_name       text not null,
-  phone           text,
-  address         text,
-  bank_name       text,
-  bank_account    text,
-  bank_code       text,
-  next_of_kin     text,
-  role            text not null default 'member' check (role in ('member', 'admin')),
-  status          text not null default 'pending' check (status in ('pending', 'active', 'suspended')),
-  onboarding_step int  not null default 0,
-  onboarding_done boolean not null default false,
-  expo_push_token text,
-  push_notifications_enabled boolean default true,
-  avatar_url      text,
-  member_no       text unique,
-  preferences     jsonb not null default '{
-    "theme": "system",
-    "notifications_enabled": true,
-    "notification_types": {
-      "payments": true,
-      "loans": true,
-      "announcements": true,
-      "messages": true
-    }
-  }'::jsonb,
-  created_at      timestamptz default now(),
-  updated_at      timestamptz default now()
-);
-```
+| Neon branch | Git branch | Use |
+|-------------|-----------|-----|
+| `main` | `main` | Production data |
+| `dev` | `dev` | Testing. A copy of `main` taken at migration time, files included |
 
-### 2. Contributions Table
-```sql
-create table public.contributions (
-  id            uuid primary key default gen_random_uuid(),
-  member_id     uuid references public.profiles(id) on delete cascade not null,
-  amount        numeric(12,2) not null,
-  month         text not null,
-  year          int  not null,
-  status        text not null default 'pending' check (status in ('pending', 'verified', 'rejected')),
-  proof_url     text,
-  payment_ref   text,
-  notes         text,
-  created_at    timestamptz default now(),
-  updated_at    timestamptz default now()
-);
-```
+Reset `dev` to a fresh copy of production with `neon branches reset dev --parent`.
+`dev` holds real member emails and Expo push tokens: anything that emails or
+pushes to real members (announcements, broadcasts, password resets) reaches
+them from `dev` too.
 
-### 3. Transactions Table
-```sql
-create table public.transactions (
-  id                uuid primary key default gen_random_uuid(),
-  member_id         uuid references public.profiles(id) on delete cascade not null,
-  paystack_ref      text unique not null,
-  amount            numeric(12,2) not null,
-  type              text not null check (type in ('contribution', 'loan_repayment', 'levy', 'dividend')),
-  status            text not null default 'pending' check (status in ('pending', 'success', 'failed', 'reversed')),
-  channel           text,
-  description       text,
-  contribution_id   uuid references public.contributions(id),
-  loan_id           uuid references public.loans(id),
-  metadata          jsonb default '{}',
-  created_at        timestamptz default now()
-);
-```
+### Moving data from Supabase
 
-### 4. Loans Table
-```sql
-create table public.loans (
-  id                uuid primary key default gen_random_uuid(),
-  member_id         uuid references public.profiles(id) on delete cascade not null,
-  amount_requested  numeric(12,2) not null,
-  amount_approved   numeric(12,2),
-  purpose           text not null,
-  type              text not null check (type in ('emergency', 'personal', 'housing', 'education', 'business')),
-  status            text not null default 'pending'
-                    check (status in ('pending', 'under_review', 'approved', 'rejected', 'disbursed', 'repaying', 'closed')),
-  interest_rate     numeric(5,2)  default 5.00,
-  tenure_months     int,
-  monthly_repayment numeric(12,2),
-  balance           numeric(12,2) default 0,
-  disbursed_at      timestamptz,
-  due_date          timestamptz,
-  admin_notes       text,
-  created_at        timestamptz default now(),
-  updated_at        timestamptz default now()
-);
-```
+`scripts/neon/migrate-from-supabase.sh` copies the schema and data from a
+Supabase database into an empty Neon branch, and imports Supabase Auth users
+into Neon Auth with the same ids. `scripts/neon/copy-storage.ts` copies the
+`member-documents` bucket. Both are safe to re-run against a fresh branch.
+Password hashes can't be carried over: imported users set a password with
+the reset flow below.
 
-### 5. Dividends Table
-```sql
-create table public.dividends (
-  id                    uuid primary key default gen_random_uuid(),
-  member_id             uuid references public.profiles(id) on delete cascade not null,
-  amount                numeric(12,2) not null,
-  year                  int not null,
-  paystack_transfer_ref text,
-  status                text not null default 'pending'
-                        check (status in ('pending', 'processing', 'success', 'failed')),
-  created_at            timestamptz default now()
-);
-```
+## Email and auth
 
-### 6. Messages Table (Support Tickets)
-```sql
-create table public.messages (
-  id          uuid primary key default gen_random_uuid(),
-  member_id   uuid references public.profiles(id) on delete cascade not null,
-  subject     text not null,
-  status      text not null default 'open'
-              check (status in ('open', 'in_progress', 'resolved', 'closed')),
-  created_at  timestamptz default now(),
-  updated_at  timestamptz default now()
-);
+Neon Auth sends the emails. Passwords are reset with an emailed one-time
+code, not a link:
 
-create table public.message_replies (
-  id          uuid primary key default gen_random_uuid(),
-  message_id  uuid references public.messages(id) on delete cascade not null,
-  sender_id   uuid references public.profiles(id) not null,
-  body        text not null,
-  created_at  timestamptz default now()
-);
-```
+1. `POST /v1/auth/reset-password` `{ email }` emails a code.
+2. `POST /v1/auth/confirm-reset` `{ email, otp, password }` sets the new password.
 
-### 7. Notifications Table
-```sql
-create table public.notifications (
-  id          uuid primary key default gen_random_uuid(),
-  member_id   uuid references public.profiles(id) on delete cascade not null,
-  title       text not null,
-  body        text not null,
-  type        text not null check (type in ('payment', 'loan', 'announcement', 'message', 'general')),
-  read        boolean not null default false,
-  data        jsonb default '{}',
-  created_at  timestamptz default now()
-);
-```
+Before production:
 
-### 8. Announcements Table
-```sql
-create table public.announcements (
-  id          uuid primary key default gen_random_uuid(),
-  title       text not null,
-  body        text not null,
-  author_id   uuid references public.profiles(id),
-  published   boolean default false,
-  created_at  timestamptz default now(),
-  updated_at  timestamptz default now()
-);
-```
+- **Trusted domain.** Neon Auth only accepts requests from trusted origins.
+  Add the server's public origin (`neon neon-auth domain add https://api.domicop.com`)
+  and set `NEON_AUTH_ORIGIN` to it. Localhost is trusted by default.
+- **Custom SMTP.** Configure your own email provider for the production
+  branch in the Neon Console (Auth → Email), so codes come from your domain.
+- **Email verification.** Set `REQUIRE_EMAIL_VERIFICATION=true` to refuse
+  sign-in until the address is confirmed.
 
-### 9. Audit Log Table
-```sql
-create table public.audit_log (
-  id          uuid primary key default gen_random_uuid(),
-  actor_id    uuid references public.profiles(id),
-  action      text not null,
-  entity      text not null,
-  entity_id   uuid,
-  metadata    jsonb default '{}',
-  created_at  timestamptz default now()
-);
-```
-
-### 10. Enable RLS and Create Policies
-```sql
--- Enable RLS
-alter table public.profiles       enable row level security;
-alter table public.contributions  enable row level security;
-alter table public.transactions   enable row level security;
-alter table public.loans          enable row level security;
-alter table public.dividends      enable row level security;
-alter table public.messages       enable row level security;
-alter table public.message_replies enable row level security;
-alter table public.notifications  enable row level security;
-
--- RLS helper function
-create or replace function public.get_user_role()
-returns text as $$
-  select nullif(current_setting('request.jwt.claims', true)::jsonb->>'user_role', '')::text;
-$$ language sql stable;
-
--- Profiles policies
-create policy "member reads own profile"   on public.profiles for select using (id = auth.uid());
-create policy "member updates own profile" on public.profiles for update using (id = auth.uid());
-create policy "admin full access"          on public.profiles for all    using (get_user_role() = 'admin');
-
--- Contributions policies
-create policy "member reads own"   on public.contributions for select using (member_id = auth.uid());
-create policy "member inserts own" on public.contributions for insert with check (member_id = auth.uid());
-create policy "admin full access"  on public.contributions for all    using (get_user_role() = 'admin');
-
--- Transactions policies
-create policy "member reads own"  on public.transactions for select using (member_id = auth.uid());
-create policy "admin full access" on public.transactions for all    using (get_user_role() = 'admin');
-
--- Loans policies
-create policy "member reads own"   on public.loans for select using (member_id = auth.uid());
-create policy "member applies"     on public.loans for insert with check (member_id = auth.uid());
-create policy "admin full access"  on public.loans for all    using (get_user_role() = 'admin');
-
--- Notifications policies
-create policy "member reads own"  on public.notifications for select using (member_id = auth.uid());
-create policy "admin full access" on public.notifications for all    using (get_user_role() = 'admin');
-
--- Messages policies
-create policy "member reads own"   on public.messages for select using (member_id = auth.uid());
-create policy "member creates"     on public.messages for insert with check (member_id = auth.uid());
-create policy "admin full access"  on public.messages for all    using (get_user_role() = 'admin');
-
--- Announcements policies
-create policy "public reads published" on public.announcements for select using (published = true);
-create policy "admin manages"          on public.announcements for all    using (get_user_role() = 'admin');
-```
-
-### 11. Storage Buckets
-```sql
-insert into storage.buckets (id, name, public) values
-  ('kyc-docs',            'kyc-docs',            false),
-  ('contribution-proofs', 'contribution-proofs', false),
-  ('loan-docs',           'loan-docs',           false),
-  ('avatars',             'avatars',             true);
-```
-
-### 12. Custom JWT Hook
-```sql
-create or replace function public.custom_access_token_hook(event jsonb)
-returns jsonb as $$
-declare
-  claims          jsonb;
-  user_role       text;
-  onboarding_done boolean;
-begin
-  select role, onboarding_done
-  into user_role, onboarding_done
-  from public.profiles
-  where id = (event->>'user_id')::uuid;
-
-  claims := event->'claims';
-  claims := jsonb_set(claims, '{user_role}',       to_jsonb(coalesce(user_role, 'member')));
-  claims := jsonb_set(claims, '{onboarding_done}', to_jsonb(coalesce(onboarding_done, false)));
-  return jsonb_set(event, '{claims}', claims);
-end;
-$$ language plpgsql stable security definer;
-```
-
-Register this under **Supabase Dashboard → Authentication → Hooks → Custom Access Token**.
-
-## Email Configuration
-
-### Enable Email Provider
-
-1. Go to **Supabase Dashboard → Authentication → Providers**
-2. Ensure **Email** provider is enabled
-3. Configure email confirmation:
-   - **Confirm email**: Enable (recommended for production)
-   - **Secure email change**: Enable
-   - **Secure password change**: Enable
-
-### Email Templates
-
-Supabase provides default email templates. To customize:
-
-1. Go to **Authentication → Email Templates**
-2. Customize templates for:
-   - Confirmation email
-   - Invitation email
-   - Magic Link email
-   - Email change confirmation
-   - Password reset email
-
-### SMTP Configuration (Recommended for Production)
-
-For production, configure a custom SMTP provider:
-
-1. Go to **Settings → Auth → Email**
-2. Enable "Use custom SMTP server"
-3. Enter your SMTP credentials (SendGrid, AWS SES, etc.)
-
-Example with SendGrid:
-- **Host**: `smtp.sendgrid.net`
-- **Port**: `587`
-- **Username**: `apikey`
-- **Password**: Your SendGrid API key
-
-### Environment Variable
-
-Add to your `.env`:
-```env
-REQUIRE_EMAIL_VERIFICATION=true
-```
+Access tokens are Neon Auth JWTs that expire after 15 minutes and are
+verified locally against the branch's JWKS. The refresh token is the Neon
+Auth session, valid for 7 days without use. Logout ends every session the
+user has, but an access token already issued keeps working until it expires.
 
 ## Running the Server
 
 ### Development Mode (with hot reload)
 ```bash
-bun run dev
+bun run dev          # .env + .env.dev (the Neon dev branch)
 ```
+
+Bootstrap the first admin on a branch with
+`bun run create-admin <email> <password> "<full name>" [phone]`.
 
 ### Production Mode
 ```bash
@@ -482,8 +262,8 @@ Once the server is running, visit:
 - `POST /auth/login` - Member login with email/password
 - `POST /auth/refresh` - Refresh access token
 - `POST /auth/logout` - Logout
-- `POST /auth/reset-password` - Request password reset
-- `POST /auth/confirm-reset` - Confirm password reset with new password
+- `POST /auth/reset-password` - Email a password-reset code
+- `POST /auth/confirm-reset` - Set a new password with the emailed code (`{ email, otp, password }`)
 - `POST /auth/change-password` - Change password (authenticated, requires current password)
 - `POST /auth/expo-token` - Store Expo push notification token
 
@@ -551,9 +331,10 @@ domicop-server/
 │   ├── app.ts                   # Elysia app (no listener)
 │   ├── realtime/
 │   │   ├── notificationSocket.ts  # /v1/ws/notifications upgrade + handlers
-│   │   └── socketHub.ts           # Socket registry + cross-instance relay
+│   │   └── socketHub.ts           # Socket registry + cross-instance relay (Postgres LISTEN/NOTIFY)
 │   ├── lib/
-│   │   ├── supabase.ts          # Supabase clients
+│   │   ├── db.ts                # postgres.js client (Neon)
+│   │   ├── auth.ts              # Neon Auth: sessions, tokens, users
 │   │   └── paystack.ts          # Paystack API integration
 │   ├── middleware/
 │   │   ├── authenticate.ts      # JWT authentication
@@ -580,7 +361,11 @@ domicop-server/
 │   └── utils/
 │       ├── audit.ts             # Audit logging
 │       └── validators.ts        # Validation helpers
-├── .env                         # Environment variables
+├── db/migrations/               # SQL migrations (bun run db:migrate)
+├── scripts/                     # create-admin, db-migrate, Supabase → Neon migration
+├── neon.ts                      # Neon config: Auth on, member-documents bucket
+├── .env                         # App settings (not committed)
+├── .env.dev                     # Neon dev branch settings (neon env pull; not committed)
 ├── .env.example                 # Environment template
 ├── package.json                 # Dependencies
 ├── tsconfig.json                # TypeScript config
@@ -597,19 +382,20 @@ instances (`WS_RELAY`, below).
 ### Deploy to Vercel
 
 `vercel.json` selects Vercel's Bun runtime (`"framework": "bun"`,
-`"bunVersion": "1.4.x"`). It also schedules the daily cleanup cron.
+`"bunVersion": "1.4.x"`), pins functions to `fra1` (Frankfurt, next to the
+Neon database in `aws-eu-central-1`) and schedules the daily cleanup cron.
 
-1. **Apply the migrations** in `supabase/migrations/` (`supabase db push`), in particular:
-   - `20261201000001_shared_rate_limits.sql`: rate-limit counters shared by all instances. Until it is applied, each instance limits on its own and logs `[RateLimit] Shared store unavailable`.
-   - `20261201000002_ws_relay_channel_lockdown.sql`: keeps clients off the private Realtime channel that relays WebSocket frames between instances.
+1. **Migrate the target branch**: `bun run db:migrate` with that branch's env.
 2. **Create the project** and import the repository. Leave Framework Preset, Build Command and Output Directory at their defaults; `vercel.json` sets them.
-3. **Set environment variables** (Settings → Environment Variables):
+3. **Set environment variables** (Settings → Environment Variables), from `neon env pull` for the branch the environment uses (`main` for Production):
 
    | Variable | Notes |
    |----------|-------|
-   | `EXPO_PUBLIC_SUPABASE_URL` | Supabase project URL |
-   | `EXPO_PUBLIC_SUPABASE_ANON_KEY` | Used only to verify user tokens |
-   | `EXPO_SUPABASE_SERVICE_ROLE_KEY` | Server-side DB access and the WebSocket relay |
+   | `DATABASE_URL` | Pooled connection string |
+   | `DATABASE_URL_UNPOOLED` | Direct connection string; the WebSocket relay LISTENs on it |
+   | `NEON_AUTH_BASE_URL`, `NEON_AUTH_JWKS_URL` | Neon Auth endpoint and keys |
+   | `NEON_AUTH_ORIGIN` | The deployment's public origin, added as a trusted domain |
+   | `NEON_STORAGE_ACCESS_KEY_ID`, `NEON_STORAGE_SECRET_ACCESS_KEY`, `NEON_STORAGE_ENDPOINT_URL_S3`, `NEON_STORAGE_REGION` | The `AWS_*` storage values under these names: Vercel reserves some `AWS_*` names |
    | `PAYSTACK_SECRET_KEY` | |
    | `PAYSTACK_WEBHOOK_SECRET` | Same value as `PAYSTACK_SECRET_KEY` |
    | `EXPO_ACCESS_TOKEN` | Expo push |
@@ -617,13 +403,13 @@ instances (`WS_RELAY`, below).
    | `CRON_SECRET` | Random string, at least 16 characters. Vercel sends it to the cron route; without it the route refuses every call |
    | `REQUIRE_EMAIL_VERIFICATION`, `PAYSTACK_BASE_URL` | Optional, same as before |
 
-   `WS_RELAY` needs no value on Vercel: it defaults to `supabase` there.
+   `WS_RELAY` needs no value on Vercel: it defaults to `postgres` there.
 4. **Deploy**, then point the Paystack webhook and the clients at the new domain.
 
 **WebSocket on Vercel.** `/v1/ws/notifications` keeps the same URL, auth and
 frames. Two things differ from a single long-lived server:
 
-- **Connections are spread across function instances.** `notify()` sends every frame through a private Supabase Realtime broadcast channel. Each instance holding sockets subscribes to it and delivers to its own sockets. This adds one HTTP call per `notify()`.
+- **Connections are spread across function instances.** `notify()` sends every frame with one `pg_notify` on the database. Each instance holding sockets LISTENs on a direct connection and delivers to its own sockets; an instance with no sockets holds no connection.
 - **Connections close when the function hits its max duration**: 300s by default, up to 800s on Pro (Settings → Functions → Max Duration). Clients must reconnect with backoff, then refetch `GET /v1/notifications` to catch up. A client that already handles deploys and restarts needs no change.
 
 **Request bodies are capped at 4.5 MB** on Vercel. That covers base64 signatures easily, but not much larger uploads.
@@ -637,7 +423,7 @@ scheduler the same way.
 
 Railway runs one long-lived process (`bun src/server.ts`), so WebSocket frames
 are delivered in-process (`WS_RELAY=local`, the default off Vercel). Set
-`WS_RELAY=supabase` if you ever run more than one replica. Set `CRON_SECRET`
+`WS_RELAY=postgres` if you ever run more than one replica. Set `CRON_SECRET`
 and call the cron route from a scheduler if you want the cleanup job.
 
 1. **Install Railway CLI**:
@@ -676,9 +462,9 @@ After deployment, configure the webhook URL in your Paystack dashboard:
 
 ## Security
 
-- **Service Role Key**: Never expose the Supabase service role key to clients. It's only used server-side.
+- **Database credentials**: `DATABASE_URL` connects as the database owner. It is server-only; clients never talk to the database or to Neon Auth directly.
 - **Webhook Validation**: Always verify Paystack webhook signatures using HMAC-SHA512.
-- **RLS Policies**: Database rows are protected by Row Level Security policies.
+- **Authorization**: Enforced in middleware (`authenticate`, `requireAdmin`, `requireActive`, `requireOfficer`) and in route handlers, not by RLS.
 - **Rate Limiting**: Auth (10/min), Payments (30/min), General (100/min).
 - **Environment Variables**: Sensitive credentials are stored in environment variables, never committed to git.
 

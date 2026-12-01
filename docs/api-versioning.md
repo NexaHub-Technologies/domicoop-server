@@ -76,7 +76,7 @@ Example — dashboard response gained new fields. Create `src/routes/v2/dashboar
 ```typescript
 import Elysia from "elysia";
 import { authenticate } from "@/middleware/authenticate";
-import { supabase } from "@/lib/supabase";
+import { sql } from "@/lib/db";
 
 export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
   .use(authenticate)
@@ -85,60 +85,49 @@ export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
     const currentYear = new Date().getFullYear();
     const currentMonth = `${currentYear}-${String(new Date().getMonth() + 1).padStart(2, "0")}`;
 
-    const [profile, contributions, activeLoan, recentTxns, announcements] =
+    const [[profile], contributions, [activeLoan], recentTxns, announcements] =
       await Promise.all([
-        supabase
-          .from("profiles")
-          .select("full_name, member_no, status, avatar_url")
-          .eq("id", userId)
-          .single(),
-
-        supabase
-          .from("contributions")
-          .select("amount, payment_status, month")
-          .eq("member_id", userId)
-          .eq("year", currentYear)
-          .eq("payment_status", "success"),
-
-        supabase
-          .from("loans")
-          .select("id, amount_approved, balance, monthly_repayment, status, due_date")
-          .eq("member_id", userId)
-          .in("status", ["disbursed", "repaying"])
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle(),
-
-        supabase
-          .from("transactions")
-          .select("id, amount, type, status, created_at, description")
-          .eq("member_id", userId)
-          .eq("status", "success")
-          .order("created_at", { ascending: false })
-          .limit(5),
-
-        supabase
-          .from("announcements")
-          .select("id, title, body, created_at")
-          .eq("published", true)
-          .order("created_at", { ascending: false })
-          .limit(3),
+        sql`SELECT full_name, member_no, status, avatar_url FROM profiles WHERE id = ${userId!}`,
+        sql<{ amount: number; month: string }[]>`
+          SELECT amount, month
+            FROM contributions
+           WHERE member_id = ${userId!} AND year = ${currentYear} AND payment_status = 'success'
+        `,
+        sql`
+          SELECT id, amount_approved, balance, monthly_repayment, status, due_date
+            FROM loans
+           WHERE member_id = ${userId!} AND status IN ('disbursed', 'repaying')
+           ORDER BY created_at DESC
+           LIMIT 1
+        `,
+        sql`
+          SELECT id, amount, type, status, created_at, description
+            FROM transactions
+           WHERE member_id = ${userId!} AND status = 'success'
+           ORDER BY created_at DESC
+           LIMIT 5
+        `,
+        sql`
+          SELECT id, title, body, created_at
+            FROM announcements
+           WHERE published
+           ORDER BY created_at DESC
+           LIMIT 3
+        `,
       ]);
 
-    const totalSavings =
-      contributions.data?.reduce((s, c) => s + Number(c.amount), 0) ?? 0;
-    const paidThisMonth =
-      contributions.data?.some((c) => c.month === currentMonth) ?? false;
+    const totalSavings = contributions.reduce((s, c) => s + Number(c.amount), 0);
+    const paidThisMonth = contributions.some((c) => c.month === currentMonth);
 
     // v2 adds credit_score and loan_eligibility
     return {
-      member: profile.data,
+      member: profile ?? null,
       total_savings: totalSavings,
       paid_this_month: paidThisMonth,
       current_month: currentMonth,
-      active_loan: activeLoan.data,
-      recent_transactions: recentTxns.data,
-      announcements: announcements.data,
+      active_loan: activeLoan ?? null,
+      recent_transactions: recentTxns,
+      announcements,
       credit_score: 720,         // NEW: v2 field
       loan_eligibility: 50000,   // NEW: v2 field
     };

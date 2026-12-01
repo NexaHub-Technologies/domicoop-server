@@ -1,4 +1,4 @@
-import { supabase } from "@/lib/supabase";
+import { sql } from "@/lib/db";
 import { paystack } from "@/lib/paystack";
 
 export interface DividendInput {
@@ -24,11 +24,9 @@ export async function distributeDividends(
   const results: DividendDistributionResult[] = [];
 
   for (const dividend of dividends) {
-    const { data: member } = await supabase
-      .from("profiles")
-      .select("bank_name, bank_account, bank_code")
-      .eq("id", dividend.member_id)
-      .single();
+    const [member] = await sql<
+      { bank_name: string | null; bank_account: string | null; bank_code: string | null }[]
+    >`SELECT bank_name, bank_account, bank_code FROM profiles WHERE id = ${dividend.member_id}`;
 
     if (!member?.bank_account || !member?.bank_code) {
       results.push({
@@ -52,13 +50,25 @@ export async function distributeDividends(
         reason: `Dividend for ${year}`,
       });
 
-      await supabase.from("dividends").insert({
-        member_id: dividend.member_id,
-        amount: dividend.amount,
-        year,
-        paystack_transfer_ref: transfer.transfer_code,
-        status: "processing",
-      });
+      // The transfer is already out, so a failed row must not mark the
+      // member as failed (and invite a second payout). Log it for
+      // reconciliation instead, as the Supabase version did implicitly.
+      try {
+        await sql`
+          INSERT INTO dividends ${sql({
+            member_id: dividend.member_id,
+            amount: dividend.amount,
+            year,
+            paystack_transfer_ref: transfer.transfer_code,
+            status: "processing",
+          })}
+        `;
+      } catch (error) {
+        console.error(
+          `[Dividends] TRANSFER SENT BUT NOT RECORDED — member ${dividend.member_id}, transfer ${transfer.transfer_code}:`,
+          error,
+        );
+      }
 
       results.push({
         member_id: dividend.member_id,

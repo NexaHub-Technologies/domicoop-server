@@ -1,9 +1,8 @@
-import { supabase } from "@/lib/supabase";
+import { isUniqueViolation, sql, type Row } from "@/lib/db";
 import { paystack } from "@/lib/paystack";
 import { writeAuditLog } from "@/utils/audit";
 import { allocateContribution, MIN_CONTRIBUTION } from "@/services/contributionAllocation";
 import { NotificationService } from "@/services/notificationService";
-import type { Database } from "@/types/database";
 
 const notificationService = NotificationService.getInstance();
 
@@ -46,11 +45,9 @@ export async function verifyContributionPayment(
   const reference = input.reference;
 
   // Idempotency pre-check (unique index on transaction_ref backs this up)
-  const { data: existing } = await supabase
-    .from("contributions")
-    .select()
-    .eq("transaction_ref", reference)
-    .maybeSingle();
+  const [existing] = await sql<Row<"contributions">[]>`
+    SELECT * FROM contributions WHERE transaction_ref = ${reference}
+  `;
   if (existing) {
     return { result: VerificationResult.AlreadyProcessed, contribution: existing };
   }
@@ -79,61 +76,64 @@ export async function verifyContributionPayment(
     return { result: VerificationResult.BelowMinimum, amount: amountNaira };
   }
 
-  // Race-safe idempotency gate: transactions.paystack_ref is UNIQUE, so a
-  // concurrent/replayed verify loses here and returns the existing record.
-  const { error: txError } = await supabase.from("transactions").insert({
-    paystack_ref: reference,
-    member_id: userId,
-    amount: tx.amount,
-    type: "contribution",
-    status: "success",
-    channel: tx.channel,
-    metadata: {
-      gateway_response: tx.gateway_response,
-      paid_at: tx.paid_at,
-      verified_at: new Date().toISOString(),
-    } as unknown as Database["public"]["Tables"]["transactions"]["Row"]["metadata"],
-  });
-  if (txError) {
-    if (txError.code === "23505") {
-      const { data: winner } = await supabase
-        .from("contributions")
-        .select()
-        .eq("transaction_ref", reference)
-        .maybeSingle();
-      return { result: VerificationResult.AlreadyProcessed, contribution: winner };
-    }
-    throw new Error(`Failed to record transaction: ${txError.message}`);
-  }
-
   const allocation = allocateContribution(amountNaira);
 
-  const { data: contribution, error } = await supabase
-    .from("contributions")
-    .insert({
-      member_id: userId,
-      amount: amountNaira,
-      shares: allocation.shares,
-      social: allocation.social,
-      savings: allocation.savings,
-      deposit: allocation.deposit,
-      year: input.year,
-      month: input.month,
-      transaction_ref: reference,
-      member_no: input.member_no ?? null,
-      member_email: input.member_email ?? null,
-      payment_method: tx.channel,
-      payment_status: "success",
-      notes: input.notes ?? null,
-    })
-    .select()
-    .single();
-  if (error) throw new Error(error.message);
+  // The ledger row, the contribution and the link between them commit
+  // together, so a failure part-way leaves nothing behind and the member can
+  // retry the same reference. transactions.paystack_ref is UNIQUE: a
+  // concurrent or replayed verify waits on the first one's insert, then loses
+  // here and returns the contribution the winner wrote.
+  let contribution: Row<"contributions">;
+  try {
+    contribution = await sql.begin(async (db) => {
+      await db`
+        INSERT INTO transactions ${db({
+          paystack_ref: reference,
+          member_id: userId,
+          amount: tx.amount,
+          type: "contribution",
+          status: "success",
+          channel: tx.channel ?? null,
+          metadata: db.json({
+            gateway_response: tx.gateway_response ?? null,
+            paid_at: tx.paid_at ?? null,
+            verified_at: new Date().toISOString(),
+          }),
+        })}
+      `;
 
-  await supabase
-    .from("transactions")
-    .update({ contribution_id: contribution.id })
-    .eq("paystack_ref", reference);
+      const [row] = await db<Row<"contributions">[]>`
+        INSERT INTO contributions ${db({
+          member_id: userId,
+          amount: amountNaira,
+          shares: allocation.shares,
+          social: allocation.social,
+          savings: allocation.savings,
+          deposit: allocation.deposit,
+          year: input.year,
+          month: input.month,
+          transaction_ref: reference,
+          member_no: input.member_no ?? null,
+          member_email: input.member_email ?? null,
+          payment_method: tx.channel ?? null,
+          payment_status: "success",
+          notes: input.notes ?? null,
+        })}
+        RETURNING *
+      `;
+
+      await db`UPDATE transactions SET contribution_id = ${row.id} WHERE paystack_ref = ${reference}`;
+      return row;
+    });
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      const [winner] = await sql<Row<"contributions">[]>`
+        SELECT * FROM contributions WHERE transaction_ref = ${reference}
+      `;
+      return { result: VerificationResult.AlreadyProcessed, contribution: winner ?? null };
+    }
+    throw new Error(`Failed to record contribution: ${(error as Error).message}`);
+  }
 
   await writeAuditLog({
     actor_id: userId,

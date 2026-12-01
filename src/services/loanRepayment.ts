@@ -1,7 +1,6 @@
-import { supabase } from "@/lib/supabase";
+import { isUniqueViolation, sql } from "@/lib/db";
 import { paystack } from "@/lib/paystack";
 import { NotificationService } from "@/services/notificationService";
-import type { Database } from "@/types/database";
 
 export enum RepaymentResult {
   Success = "success",
@@ -33,14 +32,13 @@ export async function processLoanRepayment(
   memberId: string,
   reference: string,
 ): Promise<RepaymentResponse> {
-  const { data: loan, error: loanError } = await supabase
-    .from("loans")
-    .select("id, member_id, balance, status")
-    .eq("id", loanId)
-    .eq("member_id", memberId)
-    .single();
+  const [loan] = await sql<{ id: string; member_id: string; balance: number; status: string }[]>`
+    SELECT id, member_id, balance, status
+      FROM loans
+     WHERE id = ${loanId} AND member_id = ${memberId}
+  `;
 
-  if (loanError || !loan) {
+  if (!loan) {
     return { result: RepaymentResult.LoanNotFound };
   }
 
@@ -61,25 +59,45 @@ export async function processLoanRepayment(
     return { result: RepaymentResult.UnsupportedCurrency, currency: tx.currency };
   }
 
-  // Record the transaction BEFORE touching the balance: paystack_ref is
-  // UNIQUE, so a replayed reference fails here and cannot double-credit.
-  const { error: txError } = await supabase.from("transactions").insert({
-    paystack_ref: tx.reference,
-    member_id: memberId,
-    amount: tx.amount,
-    type: "loan_repayment",
-    status: "success",
-    channel: tx.channel,
-    loan_id: loanId,
-    metadata: {
-      gateway_response: tx.gateway_response,
-      paid_at: tx.paid_at,
-      verified_at: new Date().toISOString(),
-    } as unknown as Database["public"]["Tables"]["transactions"]["Row"]["metadata"],
-  });
+  const amount = tx.amount / 100;
 
-  if (txError) {
-    if (txError.code === "23505") {
+  // The ledger row and the balance change commit together. paystack_ref is
+  // UNIQUE, so a replayed reference fails on the insert and cannot
+  // double-credit. The balance is decremented in SQL rather than written back
+  // from the value read above, so two different payments landing at once
+  // both count.
+  let updated: { balance: number; status: string };
+  try {
+    updated = await sql.begin(async (db) => {
+      await db`
+        INSERT INTO transactions ${db({
+          paystack_ref: tx.reference,
+          member_id: memberId,
+          amount: tx.amount,
+          type: "loan_repayment",
+          status: "success",
+          channel: tx.channel ?? null,
+          loan_id: loanId,
+          metadata: db.json({
+            gateway_response: tx.gateway_response ?? null,
+            paid_at: tx.paid_at ?? null,
+            verified_at: new Date().toISOString(),
+          }),
+        })}
+      `;
+
+      const [row] = await db<{ balance: number; status: string }[]>`
+        UPDATE loans
+           SET balance = GREATEST(0, balance - ${amount}),
+               status = CASE WHEN balance - ${amount} <= 0 THEN 'closed' ELSE 'repaying' END,
+               updated_at = now()
+         WHERE id = ${loanId}
+        RETURNING balance, status
+      `;
+      return row;
+    });
+  } catch (error) {
+    if (isUniqueViolation(error, "transactions_paystack_ref_key")) {
       return {
         result: RepaymentResult.AlreadyProcessed,
         loan_id: loanId,
@@ -87,25 +105,11 @@ export async function processLoanRepayment(
         loan_status: loan.status,
       };
     }
-    throw new Error(`Failed to record transaction: ${txError.message}`);
+    throw new Error(`Failed to record repayment: ${(error as Error).message}`);
   }
 
-  const amount = tx.amount / 100;
-  const newBalance = Math.max(0, Number(loan.balance) - amount);
-  const newStatus = newBalance === 0 ? "closed" : "repaying";
-
-  const { error: updateError } = await supabase
-    .from("loans")
-    .update({
-      balance: newBalance,
-      status: newStatus,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", loanId);
-
-  if (updateError) {
-    throw new Error(`Failed to update loan: ${updateError.message}`);
-  }
+  const newBalance = Number(updated.balance);
+  const newStatus = updated.status;
 
   // Settle the schedule the borrower signed on Part A item 8. Applied oldest
   // first: a payment clears the earliest outstanding installment, which is what
@@ -171,29 +175,26 @@ export async function processLoanRepayment(
  * rows.
  */
 async function applyToSchedule(loanId: string, amountNaira: number): Promise<void> {
-  const { data: rows, error } = await supabase
-    .from("loan_installments")
-    .select("id, amount, paid_amount, status")
-    .eq("loan_id", loanId)
-    .neq("status", "paid")
-    .order("installment_no", { ascending: true });
-
-  if (error) throw new Error(error.message);
+  const rows = await sql<{ id: string; amount: number; paid_amount: number; status: string }[]>`
+    SELECT id, amount, paid_amount, status
+      FROM loan_installments
+     WHERE loan_id = ${loanId} AND status <> 'paid'
+     ORDER BY installment_no
+  `;
 
   let remaining = amountNaira;
-  for (const row of rows ?? []) {
+  for (const row of rows) {
     if (remaining <= 0) break;
     const outstanding = Number(row.amount) - Number(row.paid_amount);
     const applied = Math.min(remaining, outstanding);
     const paid = Number(row.paid_amount) + applied;
     remaining = Math.round((remaining - applied) * 100) / 100;
 
-    await supabase
-      .from("loan_installments")
-      .update({
-        paid_amount: Math.round(paid * 100) / 100,
-        status: paid >= Number(row.amount) ? "paid" : row.status,
-      })
-      .eq("id", row.id);
+    await sql`
+      UPDATE loan_installments
+         SET paid_amount = ${Math.round(paid * 100) / 100},
+             status = ${paid >= Number(row.amount) ? "paid" : row.status}
+       WHERE id = ${row.id}
+    `;
   }
 }

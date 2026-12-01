@@ -8,28 +8,30 @@
  * the one holding the recipient's socket, so frames go through a relay:
  *
  *   notify() on any instance
- *     → one REST call to Supabase Realtime (private broadcast channel)
- *     → every instance that currently holds sockets is subscribed to it
+ *     → one `SELECT pg_notify(...)` on the Neon database
+ *     → every instance that currently holds sockets LISTENs on the channel
  *     → each delivers the frames to its own sockets for that topic
  *
- * An instance subscribes to the relay when it accepts its first socket and
- * leaves when its last socket closes, so idle instances hold no connection.
+ * An instance LISTENs once it accepts its first socket and closes that
+ * connection when its last socket closes, so idle instances hold no
+ * connection and the Neon compute can still scale to zero. LISTEN needs a
+ * session that stays put, so it uses the direct (unpooled) endpoint,
+ * DATABASE_URL_UNPOOLED. NOTIFY works through the pooler.
  *
- * The relay channel is private: only the service-role key can join or send
- * on it. Migration 20261201000002 adds the policies that keep the anon and
- * authenticated roles off it.
+ * Only the server's database role can reach the database, so only the server
+ * can send on or listen to the channel.
  *
- * Mode: WS_RELAY=supabase | local. Defaults to `supabase` on Vercel (VERCEL is
- * set there) and `local` everywhere else, which is the previous behaviour.
+ * Mode: WS_RELAY=postgres | local. Defaults to `postgres` on Vercel (VERCEL is
+ * set there) and `local` everywhere else.
  */
 
 import type { ServerWebSocket } from "bun";
-import type { RealtimeChannel, User } from "@supabase/supabase-js";
-import { supabase } from "@/lib/supabase";
+import { connect, sql, type Sql } from "@/lib/db";
+import type { AuthUser } from "@/lib/auth";
 
 /** Per-socket state attached at upgrade time. */
 export interface SocketData {
-  user: User;
+  user: AuthUser;
   isAdmin: boolean;
   /** Topics this socket receives: `user-<id>`, plus `admin-notifications` for admins. */
   topics: string[];
@@ -43,21 +45,19 @@ export interface Frame {
   message: object;
 }
 
-type RelayMode = "supabase" | "local";
+type RelayMode = "postgres" | "local";
 
-const RELAY_CHANNEL = "domicoop:ws-relay";
-const RELAY_EVENT = "frames";
-/** Frames per broadcast message. Keeps announcement fan-outs well under Realtime's payload limit. */
-const FRAMES_PER_MESSAGE = 100;
-/** How long a new socket waits for the relay subscription before connecting anyway. */
+const RELAY_CHANNEL = "domicoop_ws_relay";
+/** NOTIFY payloads must be under 8000 bytes; leave headroom. */
+const MAX_PAYLOAD_BYTES = 7_500;
+/** How long a new socket waits for LISTEN before connecting anyway. */
 const SUBSCRIBE_TIMEOUT_MS = 5_000;
-const BROADCAST_TIMEOUT_MS = 5_000;
 
 function resolveRelayMode(): RelayMode {
   const configured = process.env.WS_RELAY?.toLowerCase();
-  if (configured === "supabase" || configured === "local") return configured;
+  if (configured === "postgres" || configured === "local") return configured;
   if (configured) console.warn(`[SocketHub] Unknown WS_RELAY="${configured}"; using default`);
-  return process.env.VERCEL ? "supabase" : "local";
+  return process.env.VERCEL ? "postgres" : "local";
 }
 
 export const relayMode: RelayMode = resolveRelayMode();
@@ -67,8 +67,11 @@ let openSockets = 0;
 /** Upgrades between ensureRelay() and open()/abandonUpgrade(); they keep the relay alive too. */
 let pendingUpgrades = 0;
 
-let relayChannel: RealtimeChannel | null = null;
-let relayReady: Promise<boolean> | null = null;
+interface Relay {
+  connection: Sql;
+  ready: Promise<{ unlisten(): Promise<void> } | null>;
+}
+let relay: Relay | null = null;
 
 // ---------------------------------------------------------------------------
 // Local registry
@@ -114,6 +117,30 @@ function deliverLocal(frames: Frame[]): void {
 // Publishing
 // ---------------------------------------------------------------------------
 
+/** Pack frames into JSON arrays that each fit in one NOTIFY payload. */
+function packFrames(frames: Frame[]): string[] {
+  const payloads: string[] = [];
+  let batch: string[] = [];
+  let size = 2; // "[]"
+  for (const frame of frames) {
+    const json = JSON.stringify(frame);
+    const bytes = Buffer.byteLength(json);
+    if (bytes + 2 > MAX_PAYLOAD_BYTES) {
+      console.error(`[SocketHub] Frame for ${frame.topic} is ${bytes} bytes; too big to relay`);
+      continue;
+    }
+    if (batch.length && size + bytes + 1 > MAX_PAYLOAD_BYTES) {
+      payloads.push(`[${batch.join(",")}]`);
+      batch = [];
+      size = 2;
+    }
+    batch.push(json);
+    size += bytes + 1;
+  }
+  if (batch.length) payloads.push(`[${batch.join(",")}]`);
+  return payloads;
+}
+
 /**
  * Deliver frames to every socket subscribed to their topics, on whichever
  * instance holds them. Never throws: real-time delivery is best effort, and
@@ -127,109 +154,72 @@ export async function publish(frames: Frame[]): Promise<void> {
     return;
   }
 
+  const payloads = packFrames(frames);
+  if (!payloads.length) return;
   try {
-    await broadcast(frames);
+    // One round trip however many recipients: one NOTIFY per payload
+    await sql`
+      SELECT pg_notify(${RELAY_CHANNEL}, payload)
+        FROM unnest(${payloads}::text[]) AS payload
+    `;
   } catch (error) {
-    console.error("[SocketHub] Relay broadcast failed:", error);
+    console.error("[SocketHub] Relay NOTIFY failed:", (error as Error).message);
   }
 }
 
-/**
- * Send frames through Supabase Realtime's REST broadcast endpoint, batched so
- * one notify() costs one HTTP call however many recipients it has. This is
- * the same request `RealtimeChannel.httpSend()` makes, with several messages
- * per call instead of one.
- */
-async function broadcast(frames: Frame[]): Promise<void> {
-  const url = process.env.EXPO_PUBLIC_SUPABASE_URL!;
-  const key = process.env.EXPO_SUPABASE_SERVICE_ROLE_KEY!;
+// ---------------------------------------------------------------------------
+// Relay subscription (postgres mode only)
+// ---------------------------------------------------------------------------
 
-  const messages = [];
-  for (let i = 0; i < frames.length; i += FRAMES_PER_MESSAGE) {
-    messages.push({
-      topic: RELAY_CHANNEL,
-      event: RELAY_EVENT,
-      payload: { frames: frames.slice(i, i + FRAMES_PER_MESSAGE) },
-      private: true,
+function onRelayPayload(payload: string): void {
+  try {
+    const frames = JSON.parse(payload) as Frame[];
+    if (Array.isArray(frames)) deliverLocal(frames);
+  } catch (error) {
+    console.error("[SocketHub] Bad relay payload:", (error as Error).message);
+  }
+}
+
+function startRelay(): Relay {
+  const url = process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL!;
+  // One dedicated session. postgres.js re-LISTENs by itself if it reconnects.
+  const connection = connect(url, { max: 1, idle_timeout: 0 });
+  const ready = connection
+    .listen(RELAY_CHANNEL, onRelayPayload)
+    .then((sub) => sub)
+    .catch((error) => {
+      console.error("[SocketHub] LISTEN failed:", (error as Error).message);
+      return null;
     });
-  }
-
-  const response = await fetch(`${url}/realtime/v1/api/broadcast`, {
-    method: "POST",
-    headers: {
-      apikey: key,
-      Authorization: `Bearer ${key}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ messages }),
-    signal: AbortSignal.timeout(BROADCAST_TIMEOUT_MS),
-  });
-
-  if (response.status !== 202) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`HTTP ${response.status} ${detail}`.trim());
-  }
+  return { connection, ready };
 }
 
-// ---------------------------------------------------------------------------
-// Relay subscription (supabase mode only)
-// ---------------------------------------------------------------------------
-
 /**
- * Make sure this instance is subscribed to the relay before it accepts a
- * socket, so frames published right after the client connects aren't missed.
- * Resolves after SUBSCRIBE_TIMEOUT_MS at the latest. A socket that connects
- * while the relay is down still works, and its client still has the REST
- * inbox to catch up from.
+ * Make sure this instance is listening before it accepts a socket, so frames
+ * published right after the client connects aren't missed. Resolves after
+ * SUBSCRIBE_TIMEOUT_MS at the latest. A socket that connects while the relay
+ * is down still works, and its client still has the REST inbox to catch up from.
  */
 export async function ensureRelay(): Promise<void> {
   // Counted in both modes so addSocket()/abandonUpgrade() stay symmetric.
   pendingUpgrades++;
   if (relayMode === "local") return;
 
-  if (!relayReady) relayReady = subscribeRelay();
+  if (!relay) relay = startRelay();
+  const current = relay;
 
-  const ready = await Promise.race([
-    relayReady,
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), SUBSCRIBE_TIMEOUT_MS)),
+  const listening = await Promise.race([
+    current.ready,
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), SUBSCRIBE_TIMEOUT_MS)),
   ]);
-  if (!ready) console.error("[SocketHub] Relay not subscribed; accepting socket anyway");
-}
-
-function subscribeRelay(): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const channel = supabase.channel(RELAY_CHANNEL, { config: { private: true } });
-    relayChannel = channel;
-
-    channel
-      .on("broadcast", { event: RELAY_EVENT }, ({ payload }) => {
-        const frames = (payload as { frames?: Frame[] } | undefined)?.frames;
-        if (Array.isArray(frames)) deliverLocal(frames);
-      })
-      .subscribe((status, err) => {
-        if (status === "SUBSCRIBED") {
-          resolve(true);
-          return;
-        }
-        resolve(false);
-        // We left on purpose (instance went idle); nothing to report.
-        if (relayChannel !== channel) return;
-
-        console.error(`[SocketHub] Relay channel ${status}`, err?.message ?? "");
-
-        // CHANNEL_ERROR / TIMED_OUT: realtime-js retries the join with
-        // backoff on its own. Keep the channel so sockets already open here
-        // receive frames again as soon as it rejoins.
-        if (status !== "CLOSED") return;
-
-        // CLOSED without us leaving means the server ended the channel and
-        // nothing will rejoin it. Start over, right away if sockets need it.
-        relayChannel = null;
-        relayReady = null;
-        void supabase.removeChannel(channel).catch(() => {});
-        if (openSockets + pendingUpgrades > 0) relayReady = subscribeRelay();
-      });
-  });
+  if (!listening) {
+    console.error("[SocketHub] Relay not listening; accepting socket anyway");
+    // Start over on the next socket rather than reusing a failed connection
+    if (relay === current && !(await Promise.race([current.ready, Promise.resolve(null)]))) {
+      relay = null;
+      void current.connection.end({ timeout: 1 }).catch(() => {});
+    }
+  }
 }
 
 /** Call when an upgrade that went through ensureRelay() did not produce a socket. */
@@ -238,13 +228,13 @@ export function abandonUpgrade(): void {
   releaseRelayIfIdle();
 }
 
-/** Leave the relay once no sockets remain, so an idle instance holds no connection. */
+/** Stop listening once no sockets remain, so an idle instance holds no connection. */
 function releaseRelayIfIdle(): void {
-  if (relayMode === "local" || openSockets > 0 || pendingUpgrades > 0 || !relayChannel) return;
-  const channel = relayChannel;
-  relayChannel = null;
-  relayReady = null;
-  void supabase.removeChannel(channel).catch((error) => {
-    console.error("[SocketHub] Failed to leave relay channel:", error);
-  });
+  if (relayMode === "local" || openSockets > 0 || pendingUpgrades > 0 || !relay) return;
+  const { connection, ready } = relay;
+  relay = null;
+  void ready
+    .then((sub) => sub?.unlisten())
+    .catch(() => {})
+    .finally(() => connection.end({ timeout: 1 }).catch(() => {}));
 }

@@ -1,5 +1,5 @@
 import Elysia from "elysia";
-import { supabase } from "../lib/supabase";
+import { sql } from "../lib/db";
 
 /**
  * Blocks suspended members only — unlike requireActive, pending members
@@ -12,13 +12,11 @@ export const blockSuspended = new Elysia({ name: "blockSuspended" }).derive(
       return {};
     }
 
-    const { data: profile, error } = await supabase
-      .from("profiles")
-      .select("status")
-      .eq("id", userId)
-      .single();
+    const [profile] = await sql<{ status: string }[]>`
+      SELECT status FROM profiles WHERE id = ${userId}
+    `;
 
-    if (error || !profile) {
+    if (!profile) {
       set.status = 404;
       throw new Error("Profile not found");
     }

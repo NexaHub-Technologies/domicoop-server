@@ -2,10 +2,9 @@ import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
 import { requireActive } from "@/middleware/requireActive";
-import { supabase } from "@/lib/supabase";
+import { isUniqueViolation, sql, type Row } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { paginationQS, paginate, uuidParam } from "@/utils/validators";
-import type { Database } from "@/types/database";
 import {
   disburseLoan,
   finalizeDisbursementOtp,
@@ -21,7 +20,10 @@ import { amountInWords } from "@/utils/amountInWords";
 import { uploadSignature, signedDocumentUrl } from "@/services/signatures";
 import { renderLoanBond } from "@/services/loanBond";
 
-type LoanUpdate = Database["public"]["Tables"]["loans"]["Update"];
+type Loan = Row<"loans">;
+
+/** A concurrent signature changed the loan between the check and the write. */
+class SignConflict extends Error {}
 
 export const loanRoutes = new Elysia({ prefix: "/loans" })
   .use(authenticate)
@@ -31,26 +33,17 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
 
   // (tabs)/loans.tsx → GET /loans/me
   .get("/me", async ({ userId }) => {
-    const { data, error } = await supabase
-      .from("loans")
-      .select("*")
-      .eq("member_id", userId!)
-      .order("created_at", { ascending: false });
-    if (error) throw new Error(error.message);
-    return data;
+    return await sql`SELECT * FROM loans WHERE member_id = ${userId!} ORDER BY created_at DESC`;
   })
 
   // transactions/apply-for-loan.tsx → POST /loans/apply
   .post(
     "/apply",
     async ({ userId, body, set }) => {
-      const { count } = await supabase
-        .from("contributions")
-        .select("*", { count: "exact", head: true })
-        .eq("member_id", userId!)
-        .eq("payment_status", "success");
-
-      const verifiedCount = count ?? 0;
+      const [{ count: verifiedCount }] = await sql<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM contributions
+         WHERE member_id = ${userId!} AND payment_status = 'success'
+      `;
       const requiredCount = 3;
 
       if (verifiedCount < requiredCount) {
@@ -66,12 +59,13 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         };
       }
 
-      const { data: existing } = await supabase
-        .from("loans")
-        .select("id")
-        .eq("member_id", userId!)
-        .in("status", ["pending", "under_review", "approved", "disbursed", "repaying"])
-        .maybeSingle();
+      const [existing] = await sql<{ id: string }[]>`
+        SELECT id FROM loans
+         WHERE member_id = ${userId!}
+           AND status IN ('pending', 'under_review', 'approved', 'disbursed', 'repaying')
+         ORDER BY created_at DESC
+         LIMIT 1
+      `;
 
       if (existing) {
         set.status = 409;
@@ -82,9 +76,8 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         };
       }
 
-      const { data, error } = await supabase
-        .from("loans")
-        .insert({
+      const [data] = await sql<Loan[]>`
+        INSERT INTO loans ${sql({
           member_id: userId!,
           amount_requested: body.amount,
           purpose: body.purpose,
@@ -101,10 +94,9 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
           applicant_bank_name: body.applicant_bank_name,
           applicant_bank_account: body.applicant_bank_account,
           applicant_phone: body.applicant_phone,
-        })
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
+        })}
+        RETURNING *
+      `;
 
       // Signatures and guarantors are what make this a valid Part A/Part B. If
       // either fails the application is not merely incomplete, it is void — so
@@ -138,19 +130,18 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
           throw new Error(`Could not store ${missing} guarantor signature(s)`);
         }
 
-        const { error: gError } = await supabase.from("loan_guarantors").insert(guarantorRows);
-        if (gError) throw new Error(gError.message);
-
-        const { error: sigError } = await supabase
-          .from("loans")
-          .update({
-            borrower_signature_url: borrowerPath,
-            bond_signed_at: new Date().toISOString(),
-          })
-          .eq("id", data.id);
-        if (sigError) throw new Error(sigError.message);
+        await sql.begin(async (tx) => {
+          await tx`INSERT INTO loan_guarantors ${tx(guarantorRows)}`;
+          await tx`
+            UPDATE loans
+               SET borrower_signature_url = ${borrowerPath}, bond_signed_at = now()
+             WHERE id = ${data.id}
+          `;
+        });
       } catch (err) {
-        await supabase.from("loans").delete().eq("id", data.id);
+        await sql`DELETE FROM loans WHERE id = ${data.id}`.catch((e) =>
+          console.error(`[Loans] Could not remove incomplete application ${data.id}:`, e),
+        );
         set.status = 422;
         return {
           success: false,
@@ -206,45 +197,76 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
   // loans/[id].tsx → GET /loans/:id
   .get(
     "/:id",
-    async ({ params, userId, role }) => {
+    async ({ params, userId, role, set }) => {
       // Scoped for members, open for admins — mirroring GET /contributions/:id.
       // Without the branch an officer could not open the application they are
       // being asked to sign, because it is not their own loan.
       const isAdmin = role === "admin";
 
-      let query = supabase
-        .from("loans")
-        .select(
-          "*, transactions(paystack_ref, amount, created_at, channel), loan_guarantors(id, position, full_name, bank_name, bank_account, phone, signature_url, signed_at), loan_installments(id, installment_no, due_on, amount, paid_amount, status), loan_approvals(id, officer_id, officer_role, action, amount_approved, interest_rate, tenure_months, signed_at)",
-        )
-        .eq("id", params.id);
-
-      if (!isAdmin) query = query.eq("member_id", userId!);
-
-      const { data, error } = await query.single();
-      if (error) throw new Error("Loan not found");
+      // The loan with its related rows, shaped like the PostgREST embeds this
+      // replaces: arrays of objects, [] when there are none.
+      const [data] = await sql<
+        (Loan & {
+          transactions: unknown[];
+          loan_guarantors: Row<"loan_guarantors">[];
+          loan_installments: Row<"loan_installments">[];
+          loan_approvals: (Row<"loan_approvals"> & { officer_name: string | null })[];
+        })[]
+      >`
+        SELECT l.*,
+               COALESCE((
+                 SELECT json_agg(json_build_object(
+                          'paystack_ref', t.paystack_ref, 'amount', t.amount,
+                          'created_at', t.created_at, 'channel', t.channel
+                        ) ORDER BY t.created_at)
+                   FROM transactions t WHERE t.loan_id = l.id
+               ), '[]'::json) AS transactions,
+               COALESCE((
+                 SELECT json_agg(json_build_object(
+                          'id', g.id, 'position', g.position, 'full_name', g.full_name,
+                          'bank_name', g.bank_name, 'bank_account', g.bank_account,
+                          'phone', g.phone, 'signature_url', g.signature_url,
+                          'signed_at', g.signed_at
+                        ) ORDER BY g.position)
+                   FROM loan_guarantors g WHERE g.loan_id = l.id
+               ), '[]'::json) AS loan_guarantors,
+               COALESCE((
+                 SELECT json_agg(json_build_object(
+                          'id', i.id, 'installment_no', i.installment_no, 'due_on', i.due_on,
+                          'amount', i.amount, 'paid_amount', i.paid_amount, 'status', i.status
+                        ) ORDER BY i.installment_no)
+                   FROM loan_installments i WHERE i.loan_id = l.id
+               ), '[]'::json) AS loan_installments,
+               -- officer_name so the panel can say who signed rather than a UUID
+               COALESCE((
+                 SELECT json_agg(json_build_object(
+                          'id', a.id, 'officer_id', a.officer_id, 'officer_role', a.officer_role,
+                          'action', a.action, 'amount_approved', a.amount_approved,
+                          'interest_rate', a.interest_rate, 'tenure_months', a.tenure_months,
+                          'signed_at', a.signed_at, 'officer_name', o.full_name
+                        ) ORDER BY a.signed_at)
+                   FROM loan_approvals a
+                   LEFT JOIN admin_profiles o ON o.id = a.officer_id
+                  WHERE a.loan_id = l.id
+               ), '[]'::json) AS loan_approvals
+          FROM loans l
+         WHERE l.id = ${params.id}
+           ${isAdmin ? sql`` : sql`AND l.member_id = ${userId!}`}
+      `;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Loan not found");
+      }
 
       // Guarantor signatures go to officers only. They are other people's
       // handwriting, and the borrower has no reason to re-read them — but an
       // officer signing Part C is being asked to rely on them.
       const guarantors = await Promise.all(
-        (data.loan_guarantors ?? []).map(async (g) => ({
+        data.loan_guarantors.map(async (g) => ({
           ...g,
           signature_url:
             isAdmin && g.signature_url ? await signedDocumentUrl(g.signature_url) : null,
         })),
-      );
-
-      // Officer names, so the panel can say who signed rather than a UUID.
-      const approvals = await Promise.all(
-        (data.loan_approvals ?? []).map(async (a) => {
-          const { data: officer } = await supabase
-            .from("admin_profiles")
-            .select("full_name")
-            .eq("id", a.officer_id)
-            .maybeSingle();
-          return { ...a, officer_name: officer?.full_name ?? null };
-        }),
       );
 
       // bond_url is an object path in a private bucket. A bare path is useless
@@ -252,11 +274,7 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
       // short-lived signed one.
       return {
         ...data,
-        loan_guarantors: guarantors.sort((a, b) => a.position - b.position),
-        loan_installments: [...(data.loan_installments ?? [])].sort(
-          (a, b) => a.installment_no - b.installment_no,
-        ),
-        loan_approvals: approvals,
+        loan_guarantors: guarantors,
         bond_url: data.bond_url ? await signedDocumentUrl(data.bond_url) : null,
       };
     },
@@ -328,14 +346,19 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
     "/",
     async ({ query }) => {
       const { from, to } = paginate(query.page, query.limit);
-      let q = supabase
-        .from("loans")
-        .select("*, profiles(full_name, member_no)", { count: "exact" })
-        .order("created_at", { ascending: false })
-        .range(from, to);
-      if (query.status) q = q.eq("status", query.status);
-      const { data, error, count } = await q;
-      if (error) throw new Error(error.message);
+      const where = () => (query.status ? sql`WHERE l.status = ${query.status}` : sql``);
+      const [data, [{ count }]] = await Promise.all([
+        sql`
+          SELECT l.*,
+                 (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
+                    FROM profiles p WHERE p.id = l.member_id) AS profiles
+            FROM loans l
+            ${where()}
+           ORDER BY l.created_at DESC
+           LIMIT ${to - from + 1} OFFSET ${from}
+        `,
+        sql<{ count: number }[]>`SELECT count(*)::int AS count FROM loans l ${where()}`,
+      ]);
       return { data, total: count };
     },
     {
@@ -387,26 +410,15 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
     async ({ params, body, userId, set }) => {
       const DECIDABLE_FROM = ["pending", "under_review"];
 
-      const { data, error } = await supabase
-        .from("loans")
-        .update({
-          status: body.status,
-          admin_notes: body.admin_notes ?? null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", params.id)
-        .in("status", DECIDABLE_FROM)
-        .select()
-        .maybeSingle();
-
-      if (error) throw new Error(error.message);
+      const [data] = await sql<Loan[]>`
+        UPDATE loans
+           SET status = ${body.status}, admin_notes = ${body.admin_notes ?? null}, updated_at = now()
+         WHERE id = ${params.id} AND status = ANY(${DECIDABLE_FROM}::text[])
+        RETURNING *
+      `;
 
       if (!data) {
-        const { data: existing } = await supabase
-          .from("loans")
-          .select()
-          .eq("id", params.id)
-          .maybeSingle();
+        const [existing] = await sql<Loan[]>`SELECT * FROM loans WHERE id = ${params.id}`;
 
         if (!existing) {
           set.status = 404;
@@ -488,13 +500,7 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
     async ({ params, body, userId, officerRole, set }) => {
       const role = officerRole as "secretary" | "president";
 
-      const { data: loan, error: loanError } = await supabase
-        .from("loans")
-        .select("*")
-        .eq("id", params.id)
-        .maybeSingle();
-
-      if (loanError) throw new Error(loanError.message);
+      const [loan] = await sql<Loan[]>`SELECT * FROM loans WHERE id = ${params.id}`;
       if (!loan) {
         set.status = 404;
         return { error: "Loan not found" };
@@ -518,13 +524,11 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
 
       // The first officer sets the terms; the second inherits whatever is on
       // record, so a countersignature cannot silently change the amount.
-      const { data: existingSignatures } = await supabase
-        .from("loan_approvals")
-        .select("*")
-        .eq("loan_id", params.id)
-        .eq("action", body.action);
+      const existingSignatures = await sql<Row<"loan_approvals">[]>`
+        SELECT * FROM loan_approvals WHERE loan_id = ${params.id} AND action = ${body.action}
+      `;
 
-      const priorApproval = (existingSignatures ?? []).find((a) => a.officer_role !== role);
+      const priorApproval = existingSignatures.find((a) => a.officer_role !== role);
       const isFirst = !priorApproval;
 
       let terms: {
@@ -571,29 +575,115 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
           )
         : null;
 
-      const { error: signError } = await supabase.from("loan_approvals").insert({
-        loan_id: params.id,
-        officer_id: userId!,
-        officer_role: role,
-        action: body.action,
-        amount_approved: terms?.amount_approved ?? null,
-        interest_rate: terms?.interest_rate ?? null,
-        tenure_months: terms?.tenure_months ?? null,
-        signature_url: signaturePath,
-      });
+      // The signature and, when it is the second one, the decision it
+      // completes commit together. The loan row is locked first, so two
+      // officers signing at the same moment are handled one after the other
+      // and the second sees the first's signature. If anything fails, nothing
+      // is recorded and the officer can simply sign again.
+      type Outcome =
+        | { kind: "awaiting"; signedRoles: Set<string> }
+        | { kind: "approved"; signedRoles: Set<string>; loan: Loan }
+        | { kind: "cancelled"; signedRoles: Set<string>; loan: Loan };
 
-      if (signError) {
-        // 23505 on UNIQUE (loan_id, officer_role, action): this office has
-        // already signed. Idempotent rather than an error — a double-tap must
-        // not read as a failure.
-        if (signError.code === "23505") {
+      let outcome: Outcome;
+      try {
+        outcome = await sql.begin(async (tx): Promise<Outcome> => {
+          const [locked] = await tx<{ status: string }[]>`
+            SELECT status FROM loans WHERE id = ${params.id} FOR UPDATE
+          `;
+          const current = await tx<{ officer_role: string }[]>`
+            SELECT officer_role FROM loan_approvals
+             WHERE loan_id = ${params.id} AND action = ${body.action}
+          `;
+          if (
+            locked?.status !== loan.status ||
+            (current.length !== existingSignatures.length &&
+              !current.some((a) => a.officer_role === role))
+          ) {
+            throw new SignConflict(
+              "The loan changed while you were signing (the other office may have just signed). Reload it and sign again.",
+            );
+          }
+
+          // A second signature from the same office fails here on
+          // UNIQUE (loan_id, officer_role, action).
+          await tx`
+            INSERT INTO loan_approvals ${tx({
+              loan_id: params.id,
+              officer_id: userId!,
+              officer_role: role,
+              action: body.action,
+              amount_approved: terms?.amount_approved ?? null,
+              interest_rate: terms?.interest_rate ?? null,
+              tenure_months: terms?.tenure_months ?? null,
+              signature_url: signaturePath,
+            })}
+          `;
+
+          const signedRoles = new Set([...current.map((a) => a.officer_role), role]);
+          const bothSigned = signedRoles.has("secretary") && signedRoles.has("president");
+          if (!bothSigned) return { kind: "awaiting", signedRoles };
+
+          // ---- Both offices have signed. This is the moment of decision. ----
+          if (body.action === "approve" && terms) {
+            const schedule = buildSchedule({
+              principal: terms.amount_approved,
+              rate: terms.interest_rate,
+              tenureMonths: terms.tenure_months,
+            });
+
+            const [updated] = await tx<Loan[]>`
+              UPDATE loans SET ${tx({
+                status: "approved",
+                amount_approved: terms.amount_approved,
+                interest_rate: terms.interest_rate,
+                tenure_months: terms.tenure_months,
+                monthly_repayment: schedule.monthly_repayment,
+                balance: schedule.total_repayable,
+                first_installment_on: schedule.first_installment_on,
+                due_date: schedule.final_installment_on,
+                amount_in_words: amountInWords(terms.amount_approved),
+              })}, approved_at = now(), updated_at = now()
+               WHERE id = ${params.id}
+              RETURNING *
+            `;
+
+            await tx`
+              INSERT INTO loan_installments ${tx(
+                schedule.rows.map((r) => ({
+                  loan_id: params.id,
+                  installment_no: r.installment_no,
+                  due_on: r.due_on,
+                  amount: r.amount,
+                })),
+              )}
+            `;
+            return { kind: "approved", signedRoles, loan: updated };
+          }
+
+          // ---- cancel_bond ----
+          const [cancelled] = await tx<Loan[]>`
+            UPDATE loans SET bond_cancelled_at = now(), updated_at = now()
+             WHERE id = ${params.id}
+            RETURNING *
+          `;
+          return { kind: "cancelled", signedRoles, loan: cancelled };
+        });
+      } catch (error) {
+        // This office has already signed. A double-tap must read as a clear
+        // "already done", not a failure.
+        if (isUniqueViolation(error, "loan_approvals_one_per_office")) {
           set.status = 409;
           return {
             error: `The ${role} has already signed this loan.`,
             reason: "already_signed",
           };
         }
-        throw new Error(signError.message);
+        if (error instanceof SignConflict) {
+          set.status = 409;
+          return { error: error.message, reason: "concurrent_signature" };
+        }
+        throw error;
       }
 
       await writeAuditLog({
@@ -604,73 +694,26 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         metadata: { officer_role: role, ...(terms ?? {}) },
       });
 
-      const signedRoles = new Set([
-        ...(existingSignatures ?? []).map((a) => a.officer_role),
-        role,
-      ]);
-      const bothSigned = signedRoles.has("secretary") && signedRoles.has("president");
+      const signatures = [...outcome.signedRoles];
 
-      if (!bothSigned) {
+      if (outcome.kind === "awaiting") {
         const awaiting = role === "secretary" ? "president" : "secretary";
         return {
           loan,
-          signatures: [...signedRoles],
+          signatures,
           awaiting,
           message: `Recorded. Awaiting the ${awaiting}'s signature.`,
         };
       }
 
-      // ---- Both offices have signed. This is the moment of decision. ----
-      if (body.action === "approve" && terms) {
-        const schedule = buildSchedule({
-          principal: terms.amount_approved,
-          rate: terms.interest_rate,
-          tenureMonths: terms.tenure_months,
-        });
-
-        const { data: updated, error: updateError } = await supabase
-          .from("loans")
-          .update({
-            status: "approved",
-            amount_approved: terms.amount_approved,
-            interest_rate: terms.interest_rate,
-            tenure_months: terms.tenure_months,
-            monthly_repayment: schedule.monthly_repayment,
-            balance: schedule.total_repayable,
-            first_installment_on: schedule.first_installment_on,
-            due_date: schedule.final_installment_on,
-            approved_at: new Date().toISOString(),
-            amount_in_words: amountInWords(terms.amount_approved),
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", params.id)
-          .select()
-          .single();
-
-        if (updateError) throw new Error(updateError.message);
-
-        // Everything past here is best-effort: the loan is approved and both
-        // signatures are on record, so a failed schedule write or bond render
-        // must be reconciled, not allowed to undo a decision.
-        const { error: scheduleError } = await supabase.from("loan_installments").insert(
-          schedule.rows.map((r) => ({
-            loan_id: params.id,
-            installment_no: r.installment_no,
-            due_on: r.due_on,
-            amount: r.amount,
-          })),
-        );
-        if (scheduleError) {
-          console.error(
-            `[Loans] Schedule insert failed for ${params.id}:`,
-            scheduleError.message,
-          );
-        }
-
+      if (outcome.kind === "approved") {
+        // Best-effort from here: the loan is approved and both signatures are
+        // on record, so a failed bond render or notification must be
+        // reconciled, not allowed to undo a decision.
         try {
           const bondPath = await renderLoanBond(params.id);
           if (bondPath) {
-            await supabase.from("loans").update({ bond_url: bondPath }).eq("id", params.id);
+            await sql`UPDATE loans SET bond_url = ${bondPath} WHERE id = ${params.id}`;
           }
         } catch (err) {
           console.error(`[Loans] Bond render failed for ${params.id}:`, err);
@@ -683,24 +726,14 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         }
 
         return {
-          loan: updated,
-          signatures: [...signedRoles],
+          loan: outcome.loan,
+          signatures,
           awaiting: null,
           message: "Approved by both offices.",
         };
       }
 
-      // ---- cancel_bond ----
-      const { data: cancelled, error: cancelError } = await supabase
-        .from("loans")
-        .update({
-          bond_cancelled_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", params.id)
-        .select()
-        .single();
-      if (cancelError) throw new Error(cancelError.message);
+      const cancelled = outcome.loan;
 
       try {
         await renderLoanBond(params.id);
@@ -723,7 +756,7 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
 
       return {
         loan: cancelled,
-        signatures: [...signedRoles],
+        signatures,
         awaiting: null,
         message: "Bond cancelled by both offices.",
       };
@@ -746,13 +779,11 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
   .post(
     "/:id/disburse",
     async ({ params, userId, set }) => {
-      const { data: loan, error: loanError } = await supabase
-        .from("loans")
-        .select("id, status, amount_approved")
-        .eq("id", params.id)
-        .single();
+      const [loan] = await sql<{ id: string; status: string; amount_approved: number | null }[]>`
+        SELECT id, status, amount_approved FROM loans WHERE id = ${params.id}
+      `;
 
-      if (loanError || !loan) {
+      if (!loan) {
         set.status = 404;
         throw new Error("Loan not found");
       }
@@ -829,13 +860,11 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
   .post(
     "/:id/disburse/finalize",
     async ({ params, body, userId, set }) => {
-      const { data: loan, error: loanError } = await supabase
-        .from("loans")
-        .select("id, status, paystack_transfer_ref")
-        .eq("id", params.id)
-        .single();
+      const [loan] = await sql<
+        { id: string; status: string; paystack_transfer_ref: string | null }[]
+      >`SELECT id, status, paystack_transfer_ref FROM loans WHERE id = ${params.id}`;
 
-      if (loanError || !loan) {
+      if (!loan) {
         set.status = 404;
         throw new Error("Loan not found");
       }
@@ -907,13 +936,11 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
   .post(
     "/:id/disburse/otp/resend",
     async ({ params, userId, set }) => {
-      const { data: loan, error: loanError } = await supabase
-        .from("loans")
-        .select("id, status, paystack_transfer_ref")
-        .eq("id", params.id)
-        .single();
+      const [loan] = await sql<
+        { id: string; status: string; paystack_transfer_ref: string | null }[]
+      >`SELECT id, status, paystack_transfer_ref FROM loans WHERE id = ${params.id}`;
 
-      if (loanError || !loan) {
+      if (!loan) {
         set.status = 404;
         throw new Error("Loan not found");
       }

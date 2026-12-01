@@ -1,8 +1,6 @@
-import { supabase } from "@/lib/supabase";
-import type { Database } from "@/types/database";
+import { sql, type Row } from "@/lib/db";
 
-export type RegistrationWindowRow =
-  Database["public"]["Tables"]["registration_windows"]["Row"];
+export type RegistrationWindowRow = Row<"registration_windows">;
 
 /**
  * Why a registration window can be shut. Ordered from "not yet" to "never
@@ -36,15 +34,13 @@ export interface RegistrationWindowState {
  * a single window rather than picking among candidates.
  */
 export async function getActiveWindow(): Promise<RegistrationWindowState> {
-  const { data, error } = await supabase
-    .from("registration_windows")
-    .select("*")
-    .neq("state", "closed")
-    .order("opens_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const [data] = await sql<RegistrationWindowRow[]>`
+    SELECT * FROM registration_windows
+     WHERE state <> 'closed'
+     ORDER BY opens_at DESC
+     LIMIT 1
+  `;
 
-  if (error) throw new Error(error.message);
   if (!data)
     return { window: null, is_open: false, reason: "no_window", slots_remaining: null };
 
@@ -67,16 +63,13 @@ export async function getActiveWindow(): Promise<RegistrationWindowState> {
  * intake ran. Never used to price a registration.
  */
 export async function getLastClosedWindow(): Promise<RegistrationWindowRow | null> {
-  const { data, error } = await supabase
-    .from("registration_windows")
-    .select("*")
-    .eq("state", "closed")
-    .order("closes_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (error) throw new Error(error.message);
-  return data;
+  const [data] = await sql<RegistrationWindowRow[]>`
+    SELECT * FROM registration_windows
+     WHERE state = 'closed'
+     ORDER BY closes_at DESC
+     LIMIT 1
+  `;
+  return data ?? null;
 }
 
 const CLOSED_MESSAGES: Record<ClosedReason, string> = {

@@ -7,24 +7,17 @@
  * fields are NULL and populates shares, social, savings, deposit.
  */
 
-import { supabase } from "@/lib/supabase";
+import { sql } from "@/lib/db";
 import { allocateContribution } from "@/services/contributionAllocation";
 
 async function backfillAllocations() {
   console.log("Fetching contributions needing backfill...");
 
-  const { data: contributions, error } = await supabase
-    .from("contributions")
-    .select("id, amount")
-    .eq("payment_status", "success")
-    .is("shares", null);
+  const contributions = await sql<{ id: string; amount: number }[]>`
+    SELECT id, amount FROM contributions WHERE payment_status = 'success' AND shares IS NULL
+  `;
 
-  if (error) {
-    console.error("Failed to fetch contributions:", error.message);
-    process.exit(1);
-  }
-
-  if (!contributions?.length) {
+  if (!contributions.length) {
     console.log("No contributions need backfill.");
     return;
   }
@@ -38,29 +31,27 @@ async function backfillAllocations() {
     const amountNaira = Number(c.amount) / 100;
     const allocation = allocateContribution(amountNaira);
 
-    const { error: updateError } = await supabase
-      .from("contributions")
-      .update({
-        shares: allocation.shares,
-        social: allocation.social,
-        savings: allocation.savings,
-        deposit: allocation.deposit,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", c.id);
-
-    if (updateError) {
-      console.error(`Failed to update contribution ${c.id}:`, updateError.message);
-      failed++;
-    } else {
+    try {
+      await sql`
+        UPDATE contributions
+           SET shares = ${allocation.shares}, social = ${allocation.social},
+               savings = ${allocation.savings}, deposit = ${allocation.deposit},
+               updated_at = now()
+         WHERE id = ${c.id}
+      `;
       updated++;
+    } catch (updateError) {
+      console.error(`Failed to update contribution ${c.id}:`, (updateError as Error).message);
+      failed++;
     }
   }
 
   console.log(`Backfill complete: ${updated} updated, ${failed} failed.`);
 }
 
-backfillAllocations().catch((err) => {
-  console.error("Backfill failed:", err);
-  process.exit(1);
-});
+backfillAllocations()
+  .catch((err) => {
+    console.error("Backfill failed:", err);
+    process.exitCode = 1;
+  })
+  .finally(() => sql.end());

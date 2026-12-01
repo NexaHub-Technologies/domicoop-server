@@ -7,8 +7,9 @@
 -- would allow N times the limit. The counters now live here, so every
 -- instance sees the same ones.
 --
--- Server-only: called with the service-role key. RLS is on with no policies,
--- and the anon/authenticated roles get neither table nor function access.
+-- Server-only: the server connects as the owner role. RLS is on with no
+-- policies and PUBLIC gets no function access, so no other role (e.g. one
+-- the Data API would add) can read or reset the counters.
 --
 -- Safe to run before or after the code that uses it ships. Without this
 -- migration the server falls back to per-instance limiting and logs it.
@@ -22,8 +23,7 @@ CREATE TABLE IF NOT EXISTS public.rate_limits (
 
 ALTER TABLE public.rate_limits ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON public.rate_limits FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.rate_limits TO service_role;
+REVOKE ALL ON public.rate_limits FROM PUBLIC;
 
 COMMENT ON TABLE public.rate_limits IS
   'Fixed-window request counters for the API rate limiter. Server-only; rows expire at reset_at and are pruned by the daily cleanup cron.';
@@ -69,9 +69,6 @@ AS $$
   SELECT count(*)::integer FROM gone;
 $$;
 
-REVOKE ALL ON FUNCTION public.rate_limit_hit(text, integer)  FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.rate_limit_undo(text)          FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.prune_rate_limits()            FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.rate_limit_hit(text, integer) TO service_role;
-GRANT EXECUTE ON FUNCTION public.rate_limit_undo(text)         TO service_role;
-GRANT EXECUTE ON FUNCTION public.prune_rate_limits()           TO service_role;
+REVOKE ALL ON FUNCTION public.rate_limit_hit(text, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rate_limit_undo(text)         FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.prune_rate_limits()           FROM PUBLIC;

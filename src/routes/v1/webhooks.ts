@@ -1,6 +1,6 @@
 import Elysia from "elysia";
 import { verifyPaystackSignature } from "@/middleware/validateWebhook";
-import { supabase } from "@/lib/supabase";
+import { isUniqueViolation, sql, type Row } from "@/lib/db";
 import type { PaystackTransferEvent } from "@/lib/paystack";
 import { NotificationService } from "@/services/notificationService";
 import { writeAuditLog } from "@/utils/audit";
@@ -87,21 +87,15 @@ async function handleChargeSuccess(data: PaystackChargeEventData): Promise<void>
   }
 
   // Already settled by the /verify endpoint (or an earlier webhook delivery)?
-  const { data: existingTx } = await supabase
-    .from("transactions")
-    .select("id")
-    .eq("paystack_ref", reference)
-    .maybeSingle();
+  const [existingTx] = await sql`SELECT id FROM transactions WHERE paystack_ref = ${reference}`;
   if (existingTx) {
     console.log(`[Paystack Webhook] charge.success ${reference} already processed`);
     return;
   }
 
-  const { data: contribution } = await supabase
-    .from("contributions")
-    .select()
-    .eq("transaction_ref", reference)
-    .maybeSingle();
+  const [contribution] = await sql<Row<"contributions">[]>`
+    SELECT * FROM contributions WHERE transaction_ref = ${reference}
+  `;
 
   if (!contribution) {
     console.log(
@@ -121,45 +115,45 @@ async function handleChargeSuccess(data: PaystackChargeEventData): Promise<void>
     return;
   }
 
-  // Idempotency gate: unique paystack_ref; a concurrent /verify wins and this no-ops
-  const { error: txError } = await supabase.from("transactions").insert({
-    paystack_ref: reference,
-    member_id: contribution.member_id,
-    amount: data.amount,
-    type: "contribution",
-    status: "success",
-    channel: data.channel,
-    contribution_id: contribution.id,
-    metadata: {
-      source: "webhook_charge_success",
-      paid_at: data.paid_at,
-      processed_at: new Date().toISOString(),
-    },
-  });
-  if (txError) {
-    if (txError.code !== "23505") {
-      console.error("[Paystack Webhook] Failed to record charge transaction:", txError);
-    }
-    return;
-  }
-
   const allocation = allocateContribution(amountNaira);
 
-  const { error: updateError } = await supabase
-    .from("contributions")
-    .update({
-      payment_status: "success",
-      amount: amountNaira,
-      shares: allocation.shares,
-      social: allocation.social,
-      savings: allocation.savings,
-      deposit: allocation.deposit,
-      payment_method: data.channel,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", contribution.id);
-  if (updateError) {
-    console.error("[Paystack Webhook] Failed to confirm contribution:", updateError);
+  // The ledger row and the confirmation commit together. Idempotency gate:
+  // unique paystack_ref; a concurrent /verify wins and this no-ops.
+  try {
+    await sql.begin(async (tx) => {
+      await tx`
+        INSERT INTO transactions ${tx({
+          paystack_ref: reference,
+          member_id: contribution.member_id,
+          amount: data.amount,
+          type: "contribution",
+          status: "success",
+          channel: data.channel ?? null,
+          contribution_id: contribution.id,
+          metadata: tx.json({
+            source: "webhook_charge_success",
+            paid_at: data.paid_at,
+            processed_at: new Date().toISOString(),
+          }),
+        })}
+      `;
+      await tx`
+        UPDATE contributions SET ${tx({
+          payment_status: "success",
+          amount: amountNaira,
+          shares: allocation.shares,
+          social: allocation.social,
+          savings: allocation.savings,
+          deposit: allocation.deposit,
+          payment_method: data.channel ?? null,
+        })}, updated_at = now()
+         WHERE id = ${contribution.id}
+      `;
+    });
+  } catch (error) {
+    if (!isUniqueViolation(error, "transactions_paystack_ref_key")) {
+      console.error("[Paystack Webhook] Failed to confirm contribution:", error);
+    }
     return;
   }
 
@@ -199,38 +193,30 @@ async function handleTransferSuccess(data: PaystackTransferEvent["data"]): Promi
     return;
   }
 
-  const { data: loan, error: loanError } = await supabase
-    .from("loans")
-    .select("*")
-    .eq("paystack_transfer_ref", reference)
-    .single();
+  const [loan] = await sql<Row<"loans">[]>`
+    SELECT * FROM loans WHERE paystack_transfer_ref = ${reference}
+  `;
 
-  if (loanError || !loan) {
-    console.error("[Paystack Webhook] Loan not found for reference:", reference, loanError);
+  if (!loan) {
+    console.error("[Paystack Webhook] Loan not found for reference:", reference);
     return;
   }
 
   const now = new Date().toISOString();
 
-  const { error: updateError } = await supabase
-    .from("loans")
-    .update({
-      status: "disbursed",
-      disbursed_at: now,
-      updated_at: now,
-    })
-    .eq("id", loan.id);
-
-  if (updateError) {
-    console.error("[Paystack Webhook] Failed to update loan status:", updateError);
+  try {
+    await sql`
+      UPDATE loans SET status = 'disbursed', disbursed_at = ${now}, updated_at = ${now}
+       WHERE id = ${loan.id}
+    `;
+  } catch (error) {
+    console.error("[Paystack Webhook] Failed to update loan status:", error);
     return;
   }
 
-  const { data: member } = await supabase
-    .from("profiles")
-    .select("full_name, bank_account, bank_name")
-    .eq("id", loan.member_id)
-    .single();
+  const [member] = await sql<
+    { full_name: string; bank_account: string | null; bank_name: string | null }[]
+  >`SELECT full_name, bank_account, bank_name FROM profiles WHERE id = ${loan.member_id}`;
 
   const amount = Math.floor(data.amount / 100);
   const bankName = member?.bank_name || "your bank";
@@ -273,26 +259,25 @@ async function handleTransferFailed(data: PaystackTransferEvent["data"]): Promis
     return;
   }
 
-  const { data: loan, error: loanError } = await supabase
-    .from("loans")
-    .select("*")
-    .eq("paystack_transfer_ref", reference)
-    .single();
+  const [loan] = await sql<Row<"loans">[]>`
+    SELECT * FROM loans WHERE paystack_transfer_ref = ${reference}
+  `;
 
-  if (loanError || !loan) {
-    console.error("[Paystack Webhook] Loan not found for reference:", reference, loanError);
+  if (!loan) {
+    console.error("[Paystack Webhook] Loan not found for reference:", reference);
     return;
   }
 
   const now = new Date().toISOString();
 
-  await supabase
-    .from("loans")
-    .update({
-      status: "disbursement_failed",
-      updated_at: now,
-    })
-    .eq("id", loan.id);
+  try {
+    await sql`
+      UPDATE loans SET status = 'disbursement_failed', updated_at = ${now}
+       WHERE id = ${loan.id}
+    `;
+  } catch (error) {
+    console.error("[Paystack Webhook] Failed to mark the disbursement failed:", error);
+  }
 
   await NotificationService.getInstance().notify({
     userIds: [loan.member_id],
@@ -333,14 +318,12 @@ async function handleTransferReversed(data: PaystackTransferEvent["data"]): Prom
     return;
   }
 
-  const { data: loan, error: loanError } = await supabase
-    .from("loans")
-    .select("*")
-    .eq("paystack_transfer_ref", reference)
-    .single();
+  const [loan] = await sql<Row<"loans">[]>`
+    SELECT * FROM loans WHERE paystack_transfer_ref = ${reference}
+  `;
 
-  if (loanError || !loan) {
-    console.error("[Paystack Webhook] Loan not found for reference:", reference, loanError);
+  if (!loan) {
+    console.error("[Paystack Webhook] Loan not found for reference:", reference);
     return;
   }
 

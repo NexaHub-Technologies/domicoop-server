@@ -11,7 +11,6 @@
  *
  * @module services/notificationService
  * @requires expo-server-sdk
- * @requires supabase
  *
  * @example
  * ```typescript
@@ -31,12 +30,10 @@
  */
 
 import { Expo, ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
-import { supabase } from "../lib/supabase";
+import { sql, type Row } from "../lib/db";
 import { publish, type Frame } from "../realtime/socketHub";
-import type { Database } from "../types/database";
 
-type Json = Database["public"]["Tables"]["notification_logs"]["Row"]["data"];
-type NotificationRow = Database["public"]["Tables"]["notifications"]["Row"];
+type NotificationRow = Row<"notifications">;
 
 /**
  * Canonical notification type — matches the `notifications.type` CHECK
@@ -214,24 +211,22 @@ export class NotificationService {
     // Insert inbox rows (returning ids so WS frames can reference them)
     let inserted: { id: string; member_id: string }[] = [];
     if (userIds.length) {
-      const { data: rows, error } = await supabase
-        .from("notifications")
-        .insert(
-          userIds.map((member_id) => ({
-            member_id,
-            title,
-            body,
-            type,
-            data: data as Json,
-            action: (action ?? null) as Json,
-          })),
-        )
-        .select("id, member_id");
-
-      if (error) {
+      try {
+        inserted = await sql<{ id: string; member_id: string }[]>`
+          INSERT INTO notifications ${sql(
+            userIds.map((member_id) => ({
+              member_id,
+              title,
+              body,
+              type,
+              data: sql.json(data),
+              action: action ? sql.json(action) : null,
+            })),
+          )}
+          RETURNING id, member_id
+        `;
+      } catch (error) {
         console.error("Error inserting notifications:", error);
-      } else {
-        inserted = rows ?? [];
       }
     }
 
@@ -275,18 +270,23 @@ export class NotificationService {
 
     // Log WebSocket deliveries (best effort)
     if (userIds.length) {
-      const { error } = await supabase.from("notification_logs").insert(
-        userIds.map((recipient_id) => ({
-          recipient_id,
-          type,
-          channel: "websocket",
-          title,
-          body,
-          data: data as Json,
-          status: "sent",
-        })),
-      );
-      if (error) console.error("Error logging websocket notifications:", error);
+      try {
+        await sql`
+          INSERT INTO notification_logs ${sql(
+            userIds.map((recipient_id) => ({
+              recipient_id,
+              type,
+              channel: "websocket",
+              title,
+              body,
+              data: sql.json(data),
+              status: "sent",
+            })),
+          )}
+        `;
+      } catch (error) {
+        console.error("Error logging websocket notifications:", error);
+      }
     }
 
     const pushPayload: PushPayload = { title, body, type, url: action?.url ?? null };
@@ -330,20 +330,21 @@ export class NotificationService {
     type: NotificationType,
   ): Promise<string[]> {
     const column = PREFERENCE_COLUMN[type];
-    const columns = ["member_id", "push_enabled", ...(column ? [column] : [])];
 
-    const { data, error } = await supabase
-      .from("notification_preferences")
-      .select(columns.join(", "))
-      .in("member_id", userIds);
-
-    if (error || !data) {
-      if (error) console.error("Error fetching preferences:", error);
+    let rows: Record<string, unknown>[];
+    try {
+      rows = await sql`
+        SELECT member_id, push_enabled ${column ? sql`, ${sql(column)}` : sql``}
+          FROM notification_preferences
+         WHERE member_id = ANY(${userIds}::uuid[])
+      `;
+    } catch (error) {
+      console.error("Error fetching preferences:", error);
       return userIds;
     }
 
     const disabled = new Set(
-      (data as unknown as Record<string, unknown>[])
+      rows
         .filter(
           (row) => row.push_enabled === false || (column ? row[column] === false : false),
         )
@@ -370,17 +371,19 @@ export class NotificationService {
     try {
       const userIds = recipients.map((r) => r.userId);
 
-      const { data: devices, error } = await supabase
-        .from("notification_devices")
-        .select("member_id, token")
-        .in("member_id", userIds);
-
-      if (error) {
+      let devices: { member_id: string; token: string }[];
+      try {
+        devices = await sql<{ member_id: string; token: string }[]>`
+          SELECT member_id, token
+            FROM notification_devices
+           WHERE member_id = ANY(${userIds}::uuid[])
+        `;
+      } catch (error) {
         console.error("Error fetching devices for push:", error);
         return;
       }
 
-      const validDevices = (devices ?? []).filter((d) => Expo.isExpoPushToken(d.token));
+      const validDevices = devices.filter((d) => Expo.isExpoPushToken(d.token));
 
       if (!validDevices.length) {
         console.log("No valid Expo tokens found for users:", userIds);
@@ -433,19 +436,15 @@ export class NotificationService {
 
   /**
    * Unread inbox counts per user (used as push badge numbers). Falls back to
-   * an empty map — badge omitted — if the RPC is unavailable.
+   * an empty map — badge omitted — if the query fails.
    */
   private async getUnreadCounts(userIds: string[]): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
     try {
-      const { data, error } = await supabase.rpc("unread_notification_counts", {
-        user_ids: userIds,
-      });
-      if (error) {
-        console.error("Error fetching unread counts:", error);
-        return counts;
-      }
-      for (const row of data ?? []) {
+      const rows = await sql<{ member_id: string; unread: number }[]>`
+        SELECT member_id, unread FROM unread_notification_counts(${userIds}::uuid[])
+      `;
+      for (const row of rows) {
         counts.set(row.member_id, Number(row.unread));
       }
     } catch (error) {
@@ -469,11 +468,11 @@ export class NotificationService {
 
     if (!deadTokens.length) return;
 
-    const { error } = await supabase
-      .from("notification_devices")
-      .delete()
-      .in("token", deadTokens);
-    if (error) console.error("Error pruning dead devices:", error);
+    try {
+      await sql`DELETE FROM notification_devices WHERE token = ANY(${deadTokens}::text[])`;
+    } catch (error) {
+      console.error("Error pruning dead devices:", error);
+    }
   }
 
   /**
@@ -512,13 +511,16 @@ export class NotificationService {
    * Missing rows return the defaults (everything enabled).
    */
   async getPreferences(userId: string): Promise<NotificationPreferences> {
-    const { data } = await supabase
-      .from("notification_preferences")
-      .select(
-        "push_enabled, loan_enabled, contribution_enabled, dividend_enabled, meeting_enabled",
-      )
-      .eq("member_id", userId)
-      .maybeSingle();
+    const [data] = await sql<
+      Pick<
+        Row<"notification_preferences">,
+        "push_enabled" | "loan_enabled" | "contribution_enabled" | "dividend_enabled" | "meeting_enabled"
+      >[]
+    >`
+      SELECT push_enabled, loan_enabled, contribution_enabled, dividend_enabled, meeting_enabled
+        FROM notification_preferences
+       WHERE member_id = ${userId}
+    `;
 
     return {
       push_enabled: data?.push_enabled ?? true,
@@ -545,33 +547,27 @@ export class NotificationService {
 
     // Admins live in their own table; there is no "active" gate for them.
     if (target.role === "admin") {
-      const { data, error } = await supabase.from("admin_profiles").select("id");
-      if (error) {
+      try {
+        const rows = await sql<{ id: string }[]>`SELECT id FROM admin_profiles`;
+        return rows.map((a) => a.id);
+      } catch (error) {
         console.error("Error fetching admin target users:", error);
         return [];
       }
-      return data?.map((a) => a.id) || [];
     }
 
-    let query = supabase.from("profiles").select("id");
-
-    if (target.role) {
-      query = query.eq("role", target.role);
-    }
-
-    if (!target.all) {
-      // If not "all", default to only active members
-      query = query.eq("status", "active");
-    }
-
-    const { data, error } = await query;
-
-    if (error) {
+    try {
+      const rows = await sql<{ id: string }[]>`
+        SELECT id FROM profiles
+         WHERE true
+           ${target.role ? sql`AND role = ${target.role}` : sql``}
+           ${target.all ? sql`` : sql`AND status = 'active'`}
+      `;
+      return rows.map((p) => p.id);
+    } catch (error) {
       console.error("Error fetching target users:", error);
       return [];
     }
-
-    return data?.map((p) => p.id) || [];
   }
 
   /**
@@ -600,19 +596,20 @@ export class NotificationService {
     channel: string,
   ): Promise<void> {
     const logs = tickets.map((ticket, i) => ({
-      recipient_id: devices[i]?.member_id,
+      recipient_id: devices[i]?.member_id ?? null,
       type: payload.type,
       channel,
       title: payload.title,
       body: payload.body,
-      data: { url: payload.url ?? null } as Json,
+      data: sql.json({ url: payload.url ?? null }),
       status: ticket.status === "ok" ? "sent" : "failed",
-      error_message: ticket.status === "error" ? ticket.message : null,
+      error_message: ticket.status === "error" ? (ticket.message ?? null) : null,
     }));
+    if (!logs.length) return;
 
-    const { error } = await supabase.from("notification_logs").insert(logs);
-
-    if (error) {
+    try {
+      await sql`INSERT INTO notification_logs ${sql(logs)}`;
+    } catch (error) {
       console.error("Error logging notifications:", error);
     }
   }

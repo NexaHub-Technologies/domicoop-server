@@ -1,7 +1,14 @@
 import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
-import { supabase } from "@/lib/supabase";
+import {
+  AuthError,
+  createUser,
+  deleteUser,
+  getUserSecurity,
+  provisionAccount,
+} from "@/lib/auth";
+import { setWithTimestamp, sql, type Row } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { paginationQS, paginate, uuidParam } from "@/utils/validators";
 import { NotificationService } from "@/services/notificationService";
@@ -12,29 +19,33 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   .use(authenticate)
 
   // profile.tsx → GET /members/me
-  .get("/me", async ({ userId }) => {
-    const { data, error } = await supabase
-      .from("profiles")
-      .select(
-        "id, full_name, email, phone, address, bank_name, bank_account, bank_code, next_of_kin, role, status, member_no, avatar_url, created_at",
-      )
-      .eq("id", userId!)
-      .single();
-    if (error) throw new Error("Profile not found");
+  .get("/me", async ({ userId, set }) => {
+    const [data] = await sql`
+      SELECT id, full_name, email, phone, address, bank_name, bank_account, bank_code,
+             next_of_kin, role, status, member_no, avatar_url, created_at
+        FROM profiles
+       WHERE id = ${userId!}
+    `;
+    if (!data) {
+      set.status = 404;
+      throw new Error("Profile not found");
+    }
     return data;
   })
 
   // edit-profile.tsx → PATCH /members/me
   .patch(
     "/me",
-    async ({ userId, body }) => {
-      const { data, error } = await supabase
-        .from("profiles")
-        .update({ ...body, updated_at: new Date().toISOString() })
-        .eq("id", userId!)
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
+    async ({ userId, body, set }) => {
+      const [data] = await sql`
+        UPDATE profiles ${setWithTimestamp(sql, body)}
+         WHERE id = ${userId!}
+        RETURNING *
+      `;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Profile not found");
+      }
       return data;
     },
     {
@@ -56,13 +67,15 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   // security.tsx → GET /members/me/security
   // Returns non-sensitive security metadata — 2FA status, last login, active sessions count
   .get("/me/security", async ({ userId }) => {
-    const { data: authUser } = await supabase.auth.admin.getUserById(userId!);
+    const info = await getUserSecurity(userId!);
     return {
-      email: authUser.user?.email,
-      email_confirmed: !!authUser.user?.email_confirmed_at,
-      last_sign_in: authUser.user?.last_sign_in_at,
-      mfa_enabled: (authUser.user?.factors?.length ?? 0) > 0,
-      created_at: authUser.user?.created_at,
+      email: info?.email,
+      email_confirmed: info?.email_verified ?? false,
+      // Start of the newest live session: Neon Auth has no last-sign-in field
+      last_sign_in: info?.last_sign_in ?? undefined,
+      // Neon Auth's two-factor plugin is not enabled for this project
+      mfa_enabled: false,
+      created_at: info?.created_at,
     };
   })
 
@@ -72,25 +85,33 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   // Admin creates a new member account (admin-only)
   .post(
     "/",
-    async ({ body }) => {
-      const { data: authData, error: authError } = await supabase.auth.admin.createUser({
-        email: body.email,
-        password: body.password,
-        user_metadata: { full_name: body.full_name, role: "member" },
-      });
-      if (authError) throw new Error(authError.message);
-      await supabase
-        .from("profiles")
-        .update({
+    async ({ body, set }) => {
+      let user;
+      try {
+        user = await createUser({
+          email: body.email,
+          password: body.password,
+          name: body.full_name,
+        });
+      } catch (err) {
+        set.status = 400;
+        throw new Error(err instanceof AuthError ? err.message : "Could not create the member");
+      }
+      try {
+        // New member profiles start as pending
+        await provisionAccount(sql, user, "member", {
+          full_name: body.full_name,
           phone: body.phone,
           address: body.address,
-          next_of_kin: body.next_of_kin ?? null,
-          status: "pending",
-        })
-        .eq("id", authData.user!.id);
+          next_of_kin: body.next_of_kin,
+        });
+      } catch (err) {
+        await deleteUser(user.id).catch(() => {});
+        throw err;
+      }
       return {
         message: "Registration submitted. Proceed to onboarding.",
-        id: authData.user!.id,
+        id: user.id,
       };
     },
     {
@@ -109,12 +130,14 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
     "/",
     async ({ query }) => {
       const { from, to } = paginate(query.page, query.limit);
-      const { data, count, error } = await supabase
-        .from("profiles")
-        .select("*", { count: "exact" })
-        .order("created_at", { ascending: false })
-        .range(from, to);
-      if (error) throw new Error(error.message);
+      const [data, [{ count }]] = await Promise.all([
+        sql`
+          SELECT * FROM profiles
+           ORDER BY created_at DESC
+           LIMIT ${to - from + 1} OFFSET ${from}
+        `,
+        sql<{ count: number }[]>`SELECT count(*)::int AS count FROM profiles`,
+      ]);
       return { data, total: count, page: query.page ?? 1, limit: query.limit ?? 20 };
     },
     { query: paginationQS },
@@ -122,13 +145,12 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
 
   .get(
     "/:id",
-    async ({ params }) => {
-      const { data, error } = await supabase
-        .from("profiles")
-        .select("*")
-        .eq("id", params.id)
-        .single();
-      if (error) throw new Error("Member not found");
+    async ({ params, set }) => {
+      const [data] = await sql<Row<"profiles">[]>`SELECT * FROM profiles WHERE id = ${params.id}`;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Member not found");
+      }
 
       // signature_url is stored as an object path in the private
       // member-documents bucket. A bare path is useless to the admin client,
@@ -146,14 +168,16 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
 
   .patch(
     "/:id",
-    async ({ params, body, userId }) => {
-      const { data, error } = await supabase
-        .from("profiles")
-        .update({ ...body, updated_at: new Date().toISOString() })
-        .eq("id", params.id)
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
+    async ({ params, body, userId, set }) => {
+      const [data] = await sql`
+        UPDATE profiles ${setWithTimestamp(sql, body)}
+         WHERE id = ${params.id}
+        RETURNING *
+      `;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Member not found");
+      }
       await writeAuditLog({
         actor_id: userId!,
         action: "update_member",
@@ -176,13 +200,7 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   )
 
   .get("/applications/pending", async () => {
-    const { data, error } = await supabase
-      .from("profiles")
-      .select("*")
-      .eq("status", "pending")
-      .order("created_at", { ascending: true });
-    if (error) throw new Error(error.message);
-    return data;
+    return await sql`SELECT * FROM profiles WHERE status = 'pending' ORDER BY created_at`;
   })
 
   /**
@@ -210,29 +228,21 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   .post(
     "/:id/approve",
     async ({ params, userId, set }) => {
-      // `.neq(status, active)` is the concurrency gate, not a precondition
+      // `status <> 'active'` is the concurrency gate, not a precondition
       // check: of two simultaneous approvals only one matches a row, so only
-      // one audit entry and one notification are written. The loser gets null.
-      const { data, error } = await supabase
-        .from("profiles")
-        .update({ status: "active", updated_at: new Date().toISOString() })
-        .eq("id", params.id)
-        .neq("status", "active")
-        .select()
-        .maybeSingle();
-
-      if (error) throw new Error(error.message);
+      // one audit entry and one notification are written. The loser gets none.
+      const [data] = await sql<Row<"profiles">[]>`
+        UPDATE profiles SET status = 'active', updated_at = now()
+         WHERE id = ${params.id} AND status <> 'active'
+        RETURNING *
+      `;
 
       if (!data) {
         // Either the member is already active — admin clients retry this after
         // a network blip — or there is no such member. Approving twice must be
         // a no-op: a member number is an identity, and a second notification
         // would tell someone they had just been approved all over again.
-        const { data: existing } = await supabase
-          .from("profiles")
-          .select("*")
-          .eq("id", params.id)
-          .maybeSingle();
+        const [existing] = await sql`SELECT * FROM profiles WHERE id = ${params.id}`;
 
         if (!existing) {
           set.status = 404;
@@ -285,62 +295,54 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   // Admin financial statement for a member
   .get(
     "/:id/statement",
-    async ({ params, query }) => {
+    async ({ params, query, set }) => {
       const year = query.year ?? new Date().getFullYear();
 
-      const [profile, contributions, loans, transactions] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select("id, full_name, member_no, phone, address, status, created_at")
-          .eq("id", params.id)
-          .single(),
-
-        supabase
-          .from("contributions")
-          .select("*")
-          .eq("member_id", params.id)
-          .eq("year", year)
-          .order("month", { ascending: true }),
-
-        supabase
-          .from("loans")
-          .select("*")
-          .eq("member_id", params.id)
-          .order("created_at", { ascending: false }),
-
-        supabase
-          .from("transactions")
-          .select("*")
-          .eq("member_id", params.id)
-          .order("created_at", { ascending: false }),
+      const [[profile], contributions, loans, transactions] = await Promise.all([
+        sql`
+          SELECT id, full_name, member_no, phone, address, status, created_at
+            FROM profiles WHERE id = ${params.id}
+        `,
+        sql<Row<"contributions">[]>`
+          SELECT * FROM contributions
+           WHERE member_id = ${params.id} AND year = ${year}
+           ORDER BY month
+        `,
+        sql<Row<"loans">[]>`
+          SELECT * FROM loans WHERE member_id = ${params.id} ORDER BY created_at DESC
+        `,
+        sql`
+          SELECT * FROM transactions WHERE member_id = ${params.id} ORDER BY created_at DESC
+        `,
       ]);
 
-      if (!profile.data) throw new Error("Member not found");
+      if (!profile) {
+        set.status = 404;
+        throw new Error("Member not found");
+      }
 
-      const totalContributions =
-        contributions.data
-          ?.filter((c) => c.payment_status === "success")
-          .reduce((s, c) => s + Number(c.amount), 0) ?? 0;
+      const totalContributions = contributions
+        .filter((c) => c.payment_status === "success")
+        .reduce((s, c) => s + Number(c.amount), 0);
 
-      const activeLoans =
-        loans.data?.filter((l) => ["disbursed", "repaying"].includes(l.status)) ?? [];
+      const activeLoans = loans.filter((l) => ["disbursed", "repaying"].includes(l.status));
 
       return {
         year,
-        member: profile.data,
+        member: profile,
         contributions: {
           total: totalContributions,
-          items: contributions.data,
+          items: contributions,
         },
         loans: {
-          total: loans.data?.length ?? 0,
+          total: loans.length,
           active: activeLoans.length,
           outstanding_balance: activeLoans.reduce((s, l) => s + Number(l.balance), 0),
-          items: loans.data,
+          items: loans,
         },
         transactions: {
-          total: transactions.data?.length ?? 0,
-          items: transactions.data,
+          total: transactions.length,
+          items: transactions,
         },
       };
     },
