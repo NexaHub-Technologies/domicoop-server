@@ -22,6 +22,14 @@ export const app = new Elysia()
       methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     }),
   )
+  // postgres.js results are an Array subclass. Elysia serialises those but
+  // skips the headers set by earlier hooks, so routes returning a raw
+  // `sql\`...\`` result (GET /v1/admins, /members/applications/pending, ...)
+  // went out with no CORS headers and every browser call to them failed.
+  // Hand Elysia a plain array instead. Must stay before the routes.
+  .onAfterHandle({ as: "global" }, ({ response }) =>
+    Array.isArray(response) && response.constructor !== Array ? [...response] : undefined,
+  )
   .use(logger({ level: "info" }))
   .use(swagger({ documentation: { info: { title: "DOMICOOP API", version: "2.0.0" } } }))
 
