@@ -1,4 +1,5 @@
 import Elysia, { t } from "elysia";
+import { waitUntil } from "@vercel/functions";
 import { supabaseAuth, supabase } from "@/lib/supabase";
 import { authenticate } from "@/middleware/authenticate";
 import { authRateLimit } from "@/middleware/rateLimiter";
@@ -226,17 +227,21 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
 
       // Surface the new pending application on the admin dashboard;
       // never let a notification failure fail registration
-      NotificationService.getInstance()
-        .notify({
-          userIds: [],
-          type: "security",
-          title: "New member application",
-          body: `${body.full_name} has registered and is awaiting approval.`,
-          data: { event: "member_registered", member_id: data.user!.id },
-          notifyAdmins: true,
-          pushAdmins: true,
-        })
-        .catch((err) => console.error("Failed to notify admins of registration:", err));
+      // Not awaited, so the response isn't held up. On Vercel, waitUntil keeps
+      // the instance alive until it settles. Elsewhere it is a no-op.
+      waitUntil(
+        NotificationService.getInstance()
+          .notify({
+            userIds: [],
+            type: "security",
+            title: "New member application",
+            body: `${body.full_name} has registered and is awaiting approval.`,
+            data: { event: "member_registered", member_id: data.user!.id },
+            notifyAdmins: true,
+            pushAdmins: true,
+          })
+          .catch((err) => console.error("Failed to notify admins of registration:", err)),
+      );
 
       return {
         message: "Registration successful. Your application is pending admin approval.",

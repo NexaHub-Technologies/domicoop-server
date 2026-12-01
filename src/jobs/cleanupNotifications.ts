@@ -1,6 +1,7 @@
 /**
- * Removes notification logs older than 60 days. Run via `bun run cleanup:notifications`
- * (invoke on a schedule with system cron or a platform scheduler).
+ * Removes notification logs older than 60 days. Scheduled through
+ * GET /v1/cron/cleanup-notifications (a Vercel cron, see vercel.json), or run
+ * by hand with `bun run cleanup:notifications`.
  */
 
 import { supabase } from "../lib/supabase";
@@ -41,8 +42,9 @@ export async function cleanupOldNotifications(): Promise<{
   }
 }
 
-// If this file is run directly
-if (require.main === module) {
+// If this file is run directly (`bun run cleanup:notifications`). Also
+// imported by routes/v1/cron.ts, where this block must not run.
+if (import.meta.main) {
   cleanupOldNotifications().then((result) => {
     if (result.success) {
       console.log(`[Cleanup] Job completed. Deleted ${result.deletedCount} notifications.`);

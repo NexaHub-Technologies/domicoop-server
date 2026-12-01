@@ -9,11 +9,11 @@ import { loanRoutes } from "./loans";
 import { dividendRoutes } from "./dividends";
 import { messageRoutes } from "./messages";
 import { notificationRoutes } from "./notifications";
-import { websocketRoutes } from "./websocket";
 import { announcementRoutes } from "./announcements";
 import { reportRoutes } from "./reports";
 import { bankRoutes } from "./banks";
 import { webhookRoutes } from "./webhooks";
+import { cronRoutes } from "./cron";
 
 export const v1Routes = new Elysia({ prefix: "/v1" })
   .use(authRoutes)
@@ -26,8 +26,12 @@ export const v1Routes = new Elysia({ prefix: "/v1" })
   .use(dividendRoutes)
   .use(messageRoutes)
   .use(notificationRoutes)
-  .use(websocketRoutes)
   .use(announcementRoutes)
   .use(reportRoutes)
   .use(bankRoutes)
-  .use(webhookRoutes);
+  .use(webhookRoutes)
+  .use(cronRoutes);
+
+// The notification WebSocket (/v1/ws/notifications) is not an Elysia route:
+// src/server.ts upgrades it before requests reach the app. See
+// src/realtime/notificationSocket.ts.

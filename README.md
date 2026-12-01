@@ -547,7 +547,11 @@ bun run scripts/create-admin.ts <email> <password> "<full name>" [phone]
 ```
 domicop-server/
 ├── src/
-│   ├── index.ts                 # Application entry point
+│   ├── server.ts                # Entry point: Bun.serve() (local, Railway, Vercel)
+│   ├── app.ts                   # Elysia app (no listener)
+│   ├── realtime/
+│   │   ├── notificationSocket.ts  # /v1/ws/notifications upgrade + handlers
+│   │   └── socketHub.ts           # Socket registry + cross-instance relay
 │   ├── lib/
 │   │   ├── supabase.ts          # Supabase clients
 │   │   └── paystack.ts          # Paystack API integration
@@ -580,12 +584,61 @@ domicop-server/
 ├── .env.example                 # Environment template
 ├── package.json                 # Dependencies
 ├── tsconfig.json                # TypeScript config
-└── railway.toml                 # Railway deployment config
+├── railway.toml                 # Railway deployment config
+└── vercel.json                  # Vercel deployment config (Bun runtime, cron)
 ```
 
 ## Deployment
 
+The same entry point, `src/server.ts`, runs everywhere. The one behaviour
+that differs is how the notification WebSocket reaches sockets on other
+instances (`WS_RELAY`, below).
+
+### Deploy to Vercel
+
+`vercel.json` selects Vercel's Bun runtime (`"framework": "bun"`,
+`"bunVersion": "1.4.x"`). It also schedules the daily cleanup cron.
+
+1. **Apply the migrations** in `supabase/migrations/` (`supabase db push`), in particular:
+   - `20261201000001_shared_rate_limits.sql`: rate-limit counters shared by all instances. Until it is applied, each instance limits on its own and logs `[RateLimit] Shared store unavailable`.
+   - `20261201000002_ws_relay_channel_lockdown.sql`: keeps clients off the private Realtime channel that relays WebSocket frames between instances.
+2. **Create the project** and import the repository. Leave Framework Preset, Build Command and Output Directory at their defaults; `vercel.json` sets them.
+3. **Set environment variables** (Settings → Environment Variables):
+
+   | Variable | Notes |
+   |----------|-------|
+   | `EXPO_PUBLIC_SUPABASE_URL` | Supabase project URL |
+   | `EXPO_PUBLIC_SUPABASE_ANON_KEY` | Used only to verify user tokens |
+   | `EXPO_SUPABASE_SERVICE_ROLE_KEY` | Server-side DB access and the WebSocket relay |
+   | `PAYSTACK_SECRET_KEY` | |
+   | `PAYSTACK_WEBHOOK_SECRET` | Same value as `PAYSTACK_SECRET_KEY` |
+   | `EXPO_ACCESS_TOKEN` | Expo push |
+   | `CLIENT_ADMIN_ORIGIN` | Admin portal origin, for CORS |
+   | `CRON_SECRET` | Random string, at least 16 characters. Vercel sends it to the cron route; without it the route refuses every call |
+   | `REQUIRE_EMAIL_VERIFICATION`, `PAYSTACK_BASE_URL` | Optional, same as before |
+
+   `WS_RELAY` needs no value on Vercel: it defaults to `supabase` there.
+4. **Deploy**, then point the Paystack webhook and the clients at the new domain.
+
+**WebSocket on Vercel.** `/v1/ws/notifications` keeps the same URL, auth and
+frames. Two things differ from a single long-lived server:
+
+- **Connections are spread across function instances.** `notify()` sends every frame through a private Supabase Realtime broadcast channel. Each instance holding sockets subscribes to it and delivers to its own sockets. This adds one HTTP call per `notify()`.
+- **Connections close when the function hits its max duration**: 300s by default, up to 800s on Pro (Settings → Functions → Max Duration). Clients must reconnect with backoff, then refetch `GET /v1/notifications` to catch up. A client that already handles deploys and restarts needs no change.
+
+**Request bodies are capped at 4.5 MB** on Vercel. That covers base64 signatures easily, but not much larger uploads.
+
+**Cron.** `GET /v1/cron/cleanup-notifications` runs daily at 03:00 UTC. It prunes
+old notification logs and expired rate-limit counters, and authenticates with
+`Authorization: Bearer $CRON_SECRET`. On other hosts, call it from any
+scheduler the same way.
+
 ### Deploy to Railway
+
+Railway runs one long-lived process (`bun src/server.ts`), so WebSocket frames
+are delivered in-process (`WS_RELAY=local`, the default off Vercel). Set
+`WS_RELAY=supabase` if you ever run more than one replica. Set `CRON_SECRET`
+and call the cron route from a scheduler if you want the cleanup job.
 
 1. **Install Railway CLI**:
 ```bash

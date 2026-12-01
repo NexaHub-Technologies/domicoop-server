@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "bun",
+  "bunVersion": "1.4.x",
+  "crons": [
+    {
+      "path": "/v1/cron/cleanup-notifications",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}

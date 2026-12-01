@@ -1,4 +1,5 @@
 import { supabase, supabaseAuth } from "@/lib/supabase";
+import { waitUntil } from "@vercel/functions";
 import { paystack } from "@/lib/paystack";
 import { NotificationService } from "@/services/notificationService";
 import {
@@ -301,21 +302,25 @@ export async function registerMember(
     );
   }
 
-  NotificationService.getInstance()
-    .notify({
-      userIds: [],
-      type: "security",
-      title: "New member application",
-      body: `${application.full_name} registered under ${window.name} and is awaiting approval.`,
-      data: {
-        event: "member_registered",
-        member_id: userId,
-        window_id: window.id,
-      },
-      notifyAdmins: true,
-      pushAdmins: true,
-    })
-    .catch((err) => console.error("Failed to notify admins of registration:", err));
+  // Not awaited, so the response isn't held up. On Vercel, waitUntil keeps
+  // the instance alive until it settles. Elsewhere it is a no-op.
+  waitUntil(
+    NotificationService.getInstance()
+      .notify({
+        userIds: [],
+        type: "security",
+        title: "New member application",
+        body: `${application.full_name} registered under ${window.name} and is awaiting approval.`,
+        data: {
+          event: "member_registered",
+          member_id: userId,
+          window_id: window.id,
+        },
+        notifyAdmins: true,
+        pushAdmins: true,
+      })
+      .catch((err) => console.error("Failed to notify admins of registration:", err)),
+  );
 
   return {
     message: "Registration successful. Your application is pending admin approval.",

@@ -1,7 +1,8 @@
 /**
  * Notification Service
  *
- * Handles all notification delivery via Expo Push API and WebSocket broadcasting.
+ * Handles all notification delivery via Expo Push API and WebSocket broadcasting
+ * (through socketHub, which reaches sockets on any instance).
  * Supports batch sending, delivery tracking, and user preferences.
  *
  * `notify()` is the single entry point for domain events: it persists to the
@@ -30,15 +31,12 @@
  */
 
 import { Expo, ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
-import type { Elysia } from "elysia";
 import { supabase } from "../lib/supabase";
+import { publish, type Frame } from "../realtime/socketHub";
 import type { Database } from "../types/database";
 
 type Json = Database["public"]["Tables"]["notification_logs"]["Row"]["data"];
 type NotificationRow = Database["public"]["Tables"]["notifications"]["Row"];
-
-/** The running Bun server, as typed by Elysia (`app.server` after listen()) */
-type BunServer = NonNullable<Elysia["server"]>;
 
 /**
  * Canonical notification type — matches the `notifications.type` CHECK
@@ -177,7 +175,6 @@ export class NotificationService {
   private static instance: NotificationService;
   private expo: Expo;
   private batchSize: number = 500;
-  private server: BunServer | null = null;
 
   /**
    * Private constructor to enforce singleton pattern
@@ -201,26 +198,6 @@ export class NotificationService {
       NotificationService.instance = new NotificationService();
     }
     return NotificationService.instance;
-  }
-
-  /**
-   * Attach the running Bun server so the service can publish to WebSocket
-   * topics. Called once from index.ts after listen().
-   */
-  setServer(server: BunServer): void {
-    this.server = server;
-  }
-
-  /**
-   * Publish a message to a Bun pub/sub topic. No-op until setServer() is
-   * called. In-process only — horizontal scaling would need a shared broker.
-   */
-  private publish(topic: string, message: object): void {
-    try {
-      this.server?.publish(topic, JSON.stringify(message));
-    } catch (error) {
-      console.error(`Error publishing to ${topic}:`, error);
-    }
   }
 
   /**
@@ -258,33 +235,43 @@ export class NotificationService {
       }
     }
 
-    // WebSocket publish to each user's personal channel
+    // WebSocket frames: one per user's personal channel, plus the admin
+    // channel. Published together so a fan-out costs one relay call.
+    const frames: Frame[] = [];
     for (const userId of userIds) {
       const row = inserted.find((r) => r.member_id === userId);
-      this.publish(`user-${userId}`, {
-        type: "notification",
-        id: row ? toWireId(row.id) : null,
-        notification_type: type,
-        title,
-        body,
-        data,
-        action: action ?? null,
-        timestamp,
+      frames.push({
+        topic: `user-${userId}`,
+        message: {
+          type: "notification",
+          id: row ? toWireId(row.id) : null,
+          notification_type: type,
+          title,
+          body,
+          data,
+          action: action ?? null,
+          timestamp,
+        },
       });
     }
 
     // Admin dashboard channel
     if (opts.notifyAdmins) {
-      this.publish("admin-notifications", {
-        type: "notification",
-        notification_type: type,
-        title,
-        body,
-        data,
-        action: action ?? null,
-        timestamp,
+      frames.push({
+        topic: "admin-notifications",
+        message: {
+          type: "notification",
+          notification_type: type,
+          title,
+          body,
+          data,
+          action: action ?? null,
+          timestamp,
+        },
       });
     }
+
+    await publish(frames);
 
     // Log WebSocket deliveries (best effort)
     if (userIds.length) {
@@ -492,30 +479,32 @@ export class NotificationService {
   /**
    * Broadcast notification to all connected admin dashboard clients via WebSocket
    */
-  broadcastToAdmins(payload: {
+  async broadcastToAdmins(payload: {
     title: string;
     body: string;
     data?: Record<string, unknown>;
-  }): void {
-    this.publish("admin-notifications", {
-      type: "notification",
-      timestamp: new Date().toISOString(),
-      ...payload,
-    });
+  }): Promise<void> {
+    await publish([
+      {
+        topic: "admin-notifications",
+        message: { type: "notification", timestamp: new Date().toISOString(), ...payload },
+      },
+    ]);
   }
 
   /**
    * Send notification to specific user via WebSocket (for real-time updates)
    */
-  sendToUser(
+  async sendToUser(
     userId: string,
     payload: { title: string; body: string; data?: Record<string, unknown> },
-  ): void {
-    this.publish(`user-${userId}`, {
-      type: "notification",
-      timestamp: new Date().toISOString(),
-      ...payload,
-    });
+  ): Promise<void> {
+    await publish([
+      {
+        topic: `user-${userId}`,
+        message: { type: "notification", timestamp: new Date().toISOString(), ...payload },
+      },
+    ]);
   }
 
   /**

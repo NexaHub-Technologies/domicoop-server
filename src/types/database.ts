@@ -1038,6 +1038,15 @@ export type Database = {
     Functions: {
       cleanup_old_notifications: { Args: never; Returns: number }
       is_admin: { Args: { uid?: string }; Returns: boolean }
+      prune_rate_limits: { Args: never; Returns: number }
+      rate_limit_hit: {
+        Args: { p_key: string; p_window_ms: number }
+        Returns: {
+          hits: number
+          resets_at: string
+        }[]
+      }
+      rate_limit_undo: { Args: { p_key: string }; Returns: undefined }
       unread_notification_counts: {
         Args: { user_ids: string[] }
         Returns: {

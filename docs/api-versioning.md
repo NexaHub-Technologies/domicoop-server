@@ -7,10 +7,10 @@ How to manage and upgrade API versions on the DOMICOP server.
 All application routes live under a version prefix. The current setup:
 
 - `src/routes/v1/index.ts` — v1 route aggregator (`/v1`)
-- `src/index.ts` — app assembly, registers versioned routes with a single line
+- `src/app.ts` — app assembly, registers versioned routes with a single line
 
 ```
-src/index.ts
+src/app.ts
   └── .use(v1Routes)          ← single import from @/routes/v1
         ├── /v1/auth/*
         ├── /v1/members/*
@@ -49,7 +49,6 @@ import { loanRoutes } from "@/routes/v1/loans";
 import { dividendRoutes } from "@/routes/v1/dividends";
 import { messageRoutes } from "@/routes/v1/messages";
 import { notificationRoutes } from "@/routes/v1/notifications";
-import { websocketRoutes } from "@/routes/v1/websocket";
 import { announcementRoutes } from "@/routes/v1/announcements";
 import { reportRoutes } from "@/routes/v1/reports";
 
@@ -66,7 +65,6 @@ export const v2Routes = new Elysia({ prefix: "/v2" })
   .use(dividendRoutes)          // unchanged
   .use(messageRoutes)           // unchanged
   .use(notificationRoutes)      // unchanged
-  .use(websocketRoutes)         // unchanged
   .use(announcementRoutes)      // unchanged
   .use(reportRoutes);           // unchanged
 ```
@@ -151,7 +149,12 @@ The original `src/routes/v1/dashboard.ts` stays untouched. v1 clients continue r
 
 ### Step 3: Register v2 in the app
 
-**`src/index.ts`**
+> The notification WebSocket is not an Elysia route. `src/server.ts` upgrades
+> `/v1/ws/notifications` before requests reach the app (see
+> `src/realtime/notificationSocket.ts`). A `/v2` socket path would be added
+> there, not in a route aggregator.
+
+**`src/app.ts`**
 
 ```typescript
 import { Elysia } from "elysia";
@@ -253,7 +256,7 @@ export const v2Routes = new Elysia({ prefix: "/v2" })
   .use(authRoutes)
   .use(memberRoutes)
   // .use(reportRoutes)  ← intentionally removed
-  .use(websocketRoutes);
+  .use(notificationRoutes);
 ```
 
 ### Changing middleware behavior
@@ -300,10 +303,10 @@ No duplication. `POST /v1/auth/login` and `POST /v2/auth/login` share the same c
 
 ## Middleware Inheritance
 
-Global middleware (cors, logger, swagger, error handler) is defined in `src/index.ts` and applies to all versions. Versioned routes inherit it automatically.
+Global middleware (cors, logger, swagger, error handler) is defined in `src/app.ts` and applies to all versions. Versioned routes inherit it automatically.
 
 ```
-src/index.ts
+src/app.ts
   ├── .use(cors)              ← applies to everything
   ├── .use(logger)            ← applies to everything
   ├── .use(swagger)           ← applies to everything
@@ -353,7 +356,7 @@ Before declaring v2 ready:
 - [ ] Create `src/routes/v2/index.ts` aggregator
 - [ ] Version only the routes with breaking changes (copy/paste handlers only when necessary)
 - [ ] Reuse all unchanged routes from v1 (import the same module)
-- [ ] Register `v2Routes` in `src/index.ts`
+- [ ] Register `v2Routes` in `src/app.ts`
 - [ ] Swagger docs show both `/v1` and `/v2` path groups
 - [ ] `GET /` root route lists both `base_paths`
 - [ ] v1 endpoints still return identical responses (no regression)
@@ -367,7 +370,7 @@ Before declaring v2 ready:
 
 ```
 src/
-├── index.ts                     # App assembly — imports v1Routes + v2Routes
+├── app.ts                       # App assembly — imports v1Routes + v2Routes
 ├── routes/
 │   ├── v1/
 │   │   ├── index.ts             # v1 aggregator (prefix: /v1)
@@ -379,7 +382,6 @@ src/
 │   │   ├── dividends.ts         # Shared by v1 and v2
 │   │   ├── messages.ts          # Shared by v1 and v2
 │   │   ├── notifications.ts     # Shared by v1 and v2
-│   │   ├── websocket.ts         # Shared by v1 and v2
 │   │   ├── announcements.ts     # Shared by v1 and v2
 │   │   └── reports.ts           # v1 only (removed from v2)
 │   └── v2/

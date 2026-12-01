@@ -9,9 +9,10 @@ const PUBLIC_PATHS = [
   "/v1/auth/confirm-reset",
   "/v1/auth/refresh",
   "/v1/webhooks/paystack",
-  // WebSocket route authenticates itself in beforeHandle (browser clients
-  // pass the token as ?token= since they cannot set headers)
-  "/v1/ws/notifications",
+  // Scheduled jobs authenticate with CRON_SECRET instead of a user token
+  // (see routes/v1/cron.ts). The notification WebSocket never reaches this
+  // middleware: src/server.ts upgrades it before Elysia sees the request.
+  "/v1/cron/",
   "/banks",
   "/auth/login",
   "/auth/register",
@@ -19,7 +20,6 @@ const PUBLIC_PATHS = [
   "/auth/confirm-reset",
   "/auth/refresh",
   "/webhooks/paystack",
-  "/ws/notifications",
 ];
 
 // Paths that are only public for GET — the same path also serves

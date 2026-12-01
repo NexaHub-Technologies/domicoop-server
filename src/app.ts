@@ -3,9 +3,12 @@ import { cors } from "@elysiajs/cors";
 import { swagger } from "@elysiajs/swagger";
 import { logger } from "@bogeychan/elysia-logger";
 import { v1Routes } from "@/routes/v1";
-import { NotificationService } from "@/services/notificationService";
 
-const app = new Elysia()
+/**
+ * The HTTP application, without a listener. src/server.ts serves it (and the
+ * notification WebSocket) through Bun.serve(), locally, on Railway, and on Vercel.
+ */
+export const app = new Elysia()
   .use(
     cors({
       origin: [
@@ -57,13 +60,9 @@ const app = new Elysia()
     return { error: err.message ?? "Internal server error" };
   })
 
-  .listen(process.env.PORT ?? 3000);
+  // Compile once up front so the first request on a cold instance doesn't pay
+  // for it. The app never calls .listen(): src/server.ts owns Bun.serve(),
+  // which is the only entry point Vercel's Bun runtime accepts.
+  .compile();
 
-// WebSocket publishing uses Bun's in-process pub/sub — a shared broker
-// (e.g. Redis) would be needed before running multiple instances.
-if (app.server) {
-  NotificationService.getInstance().setServer(app.server);
-}
-
-console.log(`✓ DOMICOOP API running on http://localhost:${app.server?.port}`);
 export type App = typeof app;
