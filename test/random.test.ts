@@ -56,7 +56,7 @@ const later = (run: () => Promise<unknown>) => {
 
 async function contribution() {
   const member = pick(members);
-  const naira = pick([5_000, 5_500, 20_000, 12_345.67, between(5_000, 90_000)]);
+  const naira = pick([5_000, 5_500, 20_000, 12_347, between(5_000, 90_000)]);
   const res = await call("POST", "/payments/intents", {
     as: member,
     body: {
@@ -151,15 +151,17 @@ const pay = (id: string) =>
 async function repay(member: Person) {
   const id = loanOf.get(member.id);
   if (!id || id === "busy") return;
-  const naira = pick([100, 10_000, 33_333.33, between(100, 60_000)]);
+  const naira = pick([100, 10_000, 33_333, between(100, 60_000)]);
   const res = await call("POST", "/payments/intents", {
     as: member,
     body: { purpose: "loan_repayment", amount: naira, loan_id: id },
   });
   if (res.status !== 200) {
     if (res.body.reason === "more_than_owed") return;
-    // Closed: may borrow again. Another worker may have done so already.
-    if (res.status === 409 && loanOf.get(member.id) === id) loanOf.delete(member.id);
+    // Closed: may borrow again. Another worker may have done so already. A loan
+    // whose payout failed is refused too, but is still open.
+    const [{ status }] = await owner`SELECT status FROM loans WHERE id = ${id}`;
+    if (status === "closed" && loanOf.get(member.id) === id) loanOf.delete(member.id);
     return;
   }
   const kobo = Math.round(naira * 100);

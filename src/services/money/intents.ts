@@ -5,7 +5,14 @@
 
 import { sql, type Db } from "@/lib/db";
 import { MIN_CONTRIBUTION } from "@/services/contributionAllocation";
-import { getSettings, MoneyError, newReference, toKobo, toNaira } from "@/services/money/core";
+import {
+  getSettings,
+  MoneyError,
+  newReference,
+  toKobo,
+  toNaira,
+  wholeNairaToKobo,
+} from "@/services/money/core";
 import { REPAYABLE } from "@/services/money/credit";
 
 export interface Intent {
@@ -120,7 +127,7 @@ export async function contributionIntent(
     );
   }
   assertMonth(input.month);
-  const amountKobo = toKobo(input.amount);
+  const amountKobo = wholeNairaToKobo(input.amount);
   if (amountKobo < toKobo(MIN_CONTRIBUTION)) {
     throw new MoneyError(
       422,
@@ -143,6 +150,9 @@ export async function contributionIntent(
   );
 }
 
+/** ₦100, in kobo. */
+const SMALLEST_REPAYMENT = 10_000;
+
 export async function repaymentIntent(
   memberId: string,
   input: { loanId: string; amount: number },
@@ -160,15 +170,28 @@ export async function repaymentIntent(
       `A loan that is '${loan.status}' takes no repayments.`,
     );
   }
-  if (amountKobo < 10_000) {
-    throw new MoneyError(422, "below_minimum", "The smallest repayment is ₦100.", {
-      minimum: 100,
-    });
-  }
-  if (amountKobo > toKobo(Number(loan.balance))) {
+  const owedKobo = toKobo(Number(loan.balance));
+  if (amountKobo > owedKobo) {
     throw new MoneyError(422, "more_than_owed", "That is more than you owe on this loan.", {
       balance: Number(loan.balance),
     });
+  }
+  // Paying everything that is left is always allowed. A part payment must be
+  // whole naira, and must not leave a balance too small to pay.
+  const left = owedKobo - amountKobo;
+  if (left > 0 && amountKobo < SMALLEST_REPAYMENT) {
+    throw new MoneyError(422, "below_minimum", "The smallest repayment is ₦100.", {
+      minimum: toNaira(SMALLEST_REPAYMENT),
+    });
+  }
+  if (left > 0) wholeNairaToKobo(input.amount);
+  if (left > 0 && left < SMALLEST_REPAYMENT) {
+    throw new MoneyError(
+      422,
+      "too_little_left",
+      "That would leave less than ₦100. Pay the full balance instead.",
+      { balance: Number(loan.balance) },
+    );
   }
   return insertIntent(
     sql,

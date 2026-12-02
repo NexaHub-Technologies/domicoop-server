@@ -640,6 +640,29 @@ describe("repayments", () => {
     expect(await bal(`2110:${member.id}`)).toBe(5_000_000);
   });
 
+  test("a part payment is whole naira and never strands a small balance", async () => {
+    const member = await newMember();
+    const id = await paidLoan(t, member, 500_000); // ₦550,000 owed
+    const ask = (amount: number) =>
+      call("POST", "/payments/intents", {
+        as: member,
+        body: { purpose: "loan_repayment", amount, loan_id: id },
+      });
+    expect((await ask(99)).body.reason).toBe("below_minimum");
+    expect((await ask(1_000.29)).body.reason).toBe("whole_naira");
+    expect((await ask(549_950)).body.reason).toBe("too_little_left");
+    expect((await ask(549_900)).status).toBe(200);
+
+    // A small balance left by other means can still be paid off, kobo and all.
+    await owner.begin(async (tx) => {
+      await tx`SET LOCAL domicoop.maintenance = 'on'`;
+      await tx`UPDATE loans SET balance = 60.29 WHERE id = ${id}`;
+    });
+    const rest = await ask(60.29);
+    expect(rest.status).toBe(200);
+    expect(rest.body.amount_kobo).toBe(6_029);
+  });
+
   test("H3: an overpayment closes the loan and the rest is owed back, then refunded", async () => {
     const member = await newMember();
     const id = await paidLoan(t, member, 500_000);
@@ -688,8 +711,7 @@ describe("repayments", () => {
   test("M4: the balance, the schedule and the ledger always agree", async () => {
     const member = await newMember();
     const id = await paidLoan(t, member, 500_000);
-    for (const naira of [45_833.33, 10_000.5, 100_000, 100.01])
-      await payLoanBack(member, id, naira);
+    for (const naira of [45_833, 10_001, 100_000, 101]) await payLoanBack(member, id, naira);
     const loan = await loanRow(id);
     const [{ left }] =
       await owner`SELECT sum(amount - paid_amount) AS left FROM loan_installments WHERE loan_id = ${id}`;

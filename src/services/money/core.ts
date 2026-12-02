@@ -24,6 +24,18 @@ export function toKobo(naira: number): number {
   return kobo;
 }
 
+/**
+ * The same, for amounts people choose: whole naira only. The app's checkout
+ * multiplies naira by 100 itself and can get odd kobo slightly wrong.
+ */
+export function wholeNairaToKobo(naira: number): number {
+  const kobo = toKobo(naira);
+  if (kobo % 100 !== 0) {
+    throw new MoneyError(422, "whole_naira", "Use a whole number of naira, with no kobo.");
+  }
+  return kobo;
+}
+
 export const toNaira = (kobo: number): number => kobo / 100;
 
 /** For messages people read: ₦20,000 or ₦47,727.27 */

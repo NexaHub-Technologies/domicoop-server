@@ -6,7 +6,12 @@ import { isUniqueViolation, sql, type Row } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { paginationQS, paginate, uuidParam } from "@/utils/validators";
 import { notifyLoanApproved } from "@/services/loanApproval";
-import { getSettings, MoneyError, toKobo, type MoneySettings } from "@/services/money/core";
+import {
+  getSettings,
+  MoneyError,
+  wholeNairaToKobo,
+  type MoneySettings,
+} from "@/services/money/core";
 import { requireConfirm } from "@/services/money/confirm";
 import { currentMonth } from "@/services/money/intents";
 import {
@@ -196,7 +201,7 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         };
       }
 
-      toKobo(body.amount);
+      wholeNairaToKobo(body.amount);
       const limits = await loanLimits(userId!, settings);
       if (body.amount < limits.min || body.amount > limits.max) {
         set.status = 422;
@@ -703,7 +708,7 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
               max_tenure_months: MAX_TENURE_MONTHS,
             };
           }
-          toKobo(body.amount_approved);
+          wholeNairaToKobo(body.amount_approved);
           if (
             body.amount_approved > Number(loan.amount_requested) ||
             body.amount_approved > settings.loan_max_amount
