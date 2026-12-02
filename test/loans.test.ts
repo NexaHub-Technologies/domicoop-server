@@ -50,6 +50,11 @@ async function approved(amount = 500_000) {
   await signLoan(t, id, amount);
   return { member, id };
 }
+/** What the portal's loan list says about the loan's payout. */
+async function payoutInList(loanId: string) {
+  const res = await call("GET", "/loans?limit=100", { as: t.payer });
+  return res.body.data.find((l: { id: string }) => l.id === loanId).payout;
+}
 const pay = (id: string, as = t.payer) =>
   call("POST", `/loans/${id}/disburse`, { as, confirm: true });
 
@@ -248,6 +253,7 @@ describe("C5: a loan is never paid twice", () => {
     fake.verifyDown = true;
     const first = await pay(id);
     expect(first.body.status).toBe("unknown");
+    expect((await payoutInList(id)).status).toBe("unknown");
     for (let i = 0; i < 3; i++) expect((await pay(id)).body.reason).toBe("payout_in_progress");
     expect(sends()).toBe(1);
     fake.verifyDown = false;
@@ -291,9 +297,11 @@ describe("C5: a loan is never paid twice", () => {
     const first = await pay(id);
     expect(first.body.status).toBe("disbursement_failed");
     const old = await payoutRow(id);
+    expect(await payoutInList(id)).toEqual({ id: old.id, status: "failed" });
     fake.sendMode = "success";
     expect((await pay(id)).body.status).toBe("disbursed");
     expect((await payoutRow(id)).reference).not.toBe(old.reference);
+    expect((await payoutInList(id)).status).toBe("done");
     expect(await bal("1200")).toBe(moving);
   });
 

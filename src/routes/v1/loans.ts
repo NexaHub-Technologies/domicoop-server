@@ -490,7 +490,12 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         sql`
           SELECT l.*,
                  (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
-                    FROM profiles p WHERE p.id = l.member_id) AS profiles
+                    FROM profiles p WHERE p.id = l.member_id) AS profiles,
+                 (SELECT json_build_object('id', o.id, 'status', o.status)
+                    FROM payouts o
+                   WHERE o.loan_id = l.id
+                   ORDER BY (o.status NOT IN ('failed', 'reversed')) DESC, o.created_at DESC
+                   LIMIT 1) AS payout
             FROM loans l
             ${where()}
            ORDER BY l.created_at DESC
