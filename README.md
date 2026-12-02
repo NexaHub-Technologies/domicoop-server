@@ -160,13 +160,16 @@ The schema lives in `db/migrations/`, applied in name order and recorded in
   policies, `auth.*` references and the signup trigger. `provision_account()`
   replaces that trigger; the server calls it after creating a login.
 - `0002_shared_rate_limits.sql`: rate-limit counters shared by all instances.
+- `0003_audit_actor_fk.sql`: lets the audit log record admin actions.
+- `0004_protect_money_records.sql`: saves payments of ₦1,000,000 or more, and
+  refuses to delete a member who has money records.
 
 ```bash
 bun run db:status     # what is applied
 bun run db:migrate    # apply pending migrations (uses DATABASE_URL_UNPOOLED)
 ```
 
-Add a change as the next numbered file (`0003_...sql`). Test it on a branch
+Add a change as the next numbered file (`0005_...sql`). Test it on a branch
 first: `neon branches create --name my-change --parent dev`, pull that
 branch's env, migrate, test, then apply to `dev` and `main`.
 
