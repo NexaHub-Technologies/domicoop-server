@@ -65,19 +65,24 @@ async function recordTransaction(
 
 // ---- Contributions ----------------------------------------------------------
 
-export async function creditContribution(
-  tx: Tx,
-  received: Received,
-  input: { memberId: string; month: string; notes?: string | null },
-): Promise<Row<"contributions">> {
-  const amount = toNaira(received.amountKobo);
-  if (amount < MIN_CONTRIBUTION) {
+/** Refuse an amount too small to be a contribution. */
+export function assertContribution(amountKobo: number): void {
+  if (toNaira(amountKobo) < MIN_CONTRIBUTION) {
     throw new MoneyError(
       422,
       "below_minimum",
       `A contribution must be at least ₦${MIN_CONTRIBUTION.toLocaleString()}.`,
     );
   }
+}
+
+export async function creditContribution(
+  tx: Tx,
+  received: Received,
+  input: { memberId: string; month: string; notes?: string | null },
+): Promise<Row<"contributions">> {
+  assertContribution(received.amountKobo);
+  const amount = toNaira(received.amountKobo);
 
   // One payment per member at a time, so two in the same month split correctly.
   const [member] = await tx<{ member_no: string | null; email: string | null }[]>`

@@ -28,6 +28,10 @@ const handle: AnyElysia["fetch"] = app.fetch;
 const server = Bun.serve<SocketData>({
   port: Number(process.env.PORT ?? 3000),
 
+  // Bun drops a connection that is quiet for 10 seconds, even while a slow
+  // request is still running. Browsers then send that request a second time.
+  idleTimeout: 120,
+
   fetch(request, server) {
     if (isNotificationSocketPath(new URL(request.url).pathname)) {
       return upgradeNotificationSocket(request, server);

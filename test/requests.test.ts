@@ -176,6 +176,21 @@ describe("unmatched money", () => {
     ).toBe(1);
   });
 
+  test("too small for a contribution is refused when asked, not at the end", async () => {
+    const reference = await stray(400_000);
+    const member = await newMember();
+    const res = await ask({
+      kind: "place_payment",
+      reference,
+      member_id: member.id,
+      purpose: "contribution",
+      month: thisMonth(),
+      reason: "Payer showed the receipt",
+    });
+    expect(res.status).toBe(422);
+    expect(res.body.reason).toBe("below_minimum");
+  });
+
   test("its case cannot simply be closed", async () => {
     const reference = await stray();
     const [c] = await owner`SELECT id FROM payment_cases WHERE reference = ${reference}`;

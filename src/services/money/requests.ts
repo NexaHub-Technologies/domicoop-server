@@ -21,6 +21,7 @@ import {
   type Actor,
 } from "@/services/money/core";
 import {
+  assertContribution,
   creditContribution,
   creditRegistration,
   creditRepayment,
@@ -161,11 +162,14 @@ async function assertNoDispute(tx: Tx, memberId: string): Promise<void> {
 }
 
 /** Where a payment should go, checked. Used by manual and unmatched payments. */
-async function checkTarget(tx: Tx, input: RequestInput) {
+async function checkTarget(tx: Tx, input: RequestInput, amountKobo: number) {
   const purpose = need(input.purpose, "what the payment is for");
   const memberId = need(input.member_id, "the member");
   await requireMember(tx, memberId);
-  if (purpose === "contribution") assertMonth(need(input.month, "the month"));
+  if (purpose === "contribution") {
+    assertMonth(need(input.month, "the month"));
+    assertContribution(amountKobo);
+  }
   if (purpose === "loan_repayment") {
     const loan = await requireLoan(tx, need(input.loan_id, "the loan"));
     if (loan.member_id !== memberId) {
@@ -242,7 +246,8 @@ const KINDS: Record<RequestKind, Kind> = {
   // ---- Cash or a bank transfer that did not come through Paystack
   manual_payment: {
     async check(tx, input) {
-      const target = await checkTarget(tx, input);
+      const amountKobo = toKobo(need(input.amount, "the amount"));
+      const target = await checkTarget(tx, input, amountKobo);
       const receivedOn = need(input.received_on, "the date the money was received");
       if (Number.isNaN(Date.parse(receivedOn)) || Date.parse(receivedOn) > Date.now()) {
         throw new MoneyError(422, "bad_date", "The date must be today or earlier.");
@@ -250,7 +255,7 @@ const KINDS: Record<RequestKind, Kind> = {
       return {
         memberId: target.memberId,
         loanId: target.loanId,
-        amountKobo: toKobo(need(input.amount, "the amount")),
+        amountKobo,
         payload: {
           purpose: target.purpose,
           month: target.month,
@@ -287,7 +292,7 @@ const KINDS: Record<RequestKind, Kind> = {
     async check(tx, input) {
       const reference = need(input.reference, "the payment reference");
       const payment = await requireUnmatched(tx, reference);
-      const target = await checkTarget(tx, input);
+      const target = await checkTarget(tx, input, payment.amountKobo);
       return {
         memberId: target.memberId,
         loanId: target.loanId,
