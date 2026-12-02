@@ -7,10 +7,10 @@ How to manage and upgrade API versions on the DOMICOP server.
 All application routes live under a version prefix. The current setup:
 
 - `src/routes/v1/index.ts` — v1 route aggregator (`/v1`)
-- `src/app.ts` — app assembly, registers versioned routes with a single line
+- `src/httpApp.ts` — app assembly, registers versioned routes with a single line
 
 ```
-src/app.ts
+src/httpApp.ts
   └── .use(v1Routes)          ← single import from @/routes/v1
         ├── /v1/auth/*
         ├── /v1/members/*
@@ -143,7 +143,7 @@ The original `src/routes/v1/dashboard.ts` stays untouched. v1 clients continue r
 > `src/realtime/notificationSocket.ts`). A `/v2` socket path would be added
 > there, not in a route aggregator.
 
-**`src/app.ts`**
+**`src/httpApp.ts`**
 
 ```typescript
 import { Elysia } from "elysia";
@@ -292,10 +292,10 @@ No duplication. `POST /v1/auth/login` and `POST /v2/auth/login` share the same c
 
 ## Middleware Inheritance
 
-Global middleware (cors, logger, swagger, error handler) is defined in `src/app.ts` and applies to all versions. Versioned routes inherit it automatically.
+Global middleware (cors, logger, swagger, error handler) is defined in `src/httpApp.ts` and applies to all versions. Versioned routes inherit it automatically.
 
 ```
-src/app.ts
+src/httpApp.ts
   ├── .use(cors)              ← applies to everything
   ├── .use(logger)            ← applies to everything
   ├── .use(swagger)           ← applies to everything
@@ -345,7 +345,7 @@ Before declaring v2 ready:
 - [ ] Create `src/routes/v2/index.ts` aggregator
 - [ ] Version only the routes with breaking changes (copy/paste handlers only when necessary)
 - [ ] Reuse all unchanged routes from v1 (import the same module)
-- [ ] Register `v2Routes` in `src/app.ts`
+- [ ] Register `v2Routes` in `src/httpApp.ts`
 - [ ] Swagger docs show both `/v1` and `/v2` path groups
 - [ ] `GET /` root route lists both `base_paths`
 - [ ] v1 endpoints still return identical responses (no regression)
@@ -359,7 +359,7 @@ Before declaring v2 ready:
 
 ```
 src/
-├── app.ts                       # App assembly — imports v1Routes + v2Routes
+├── httpApp.ts                   # App assembly — imports v1Routes + v2Routes
 ├── routes/
 │   ├── v1/
 │   │   ├── index.ts             # v1 aggregator (prefix: /v1)

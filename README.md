@@ -328,7 +328,7 @@ bun run scripts/create-admin.ts <email> <password> "<full name>" [phone]
 domicop-server/
 ├── src/
 │   ├── server.ts                # Entry point: Bun.serve() (local, Railway, Vercel)
-│   ├── app.ts                   # Elysia app (no listener)
+│   ├── httpApp.ts               # Elysia app (no listener)
 │   ├── realtime/
 │   │   ├── notificationSocket.ts  # /v1/ws/notifications upgrade + handlers
 │   │   └── socketHub.ts           # Socket registry + cross-instance relay (Postgres LISTEN/NOTIFY)
