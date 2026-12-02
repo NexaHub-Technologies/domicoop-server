@@ -47,6 +47,8 @@ export interface ResolvedUser {
    * Part C of a loan application.
    */
   officerRole: OfficerRole | null;
+  /** May manage admins, offices and the money settings. */
+  isSuperAdmin: boolean;
 }
 
 export interface AuthSession {
@@ -133,7 +135,11 @@ async function authRequest<T>(
   } catch {
     body = { message: text };
   }
-  return { status: response.status, body: body as T, sessionCookie: sessionCookieFrom(response) };
+  return {
+    status: response.status,
+    body: body as T,
+    sessionCookie: sessionCookieFrom(response),
+  };
 }
 
 function failure(res: AuthResponse<unknown>, fallback: string, status?: number): AuthError {
@@ -169,7 +175,10 @@ async function mintSession(sessionCookie: string, user?: AuthUser): Promise<Auth
 // Public API
 // ---------------------------------------------------------------------------
 
-export async function signInWithPassword(email: string, password: string): Promise<AuthSession> {
+export async function signInWithPassword(
+  email: string,
+  password: string,
+): Promise<AuthSession> {
   const res = await authRequest<{ user?: BetterAuthUser }>("/sign-in/email", {
     body: { email, password },
   });
@@ -241,7 +250,12 @@ export async function getUserSecurity(userId: string): Promise<{
   last_sign_in: string | null;
 } | null> {
   const [row] = await sql<
-    { email: string; email_verified: boolean; created_at: string; last_sign_in: string | null }[]
+    {
+      email: string;
+      email_verified: boolean;
+      created_at: string;
+      last_sign_in: string | null;
+    }[]
   >`
     SELECT u.email,
            u."emailVerified" AS email_verified,
@@ -279,11 +293,27 @@ export async function requestPasswordReset(email: string): Promise<void> {
  * Set a new password with the emailed code. Also how users imported from
  * Supabase get a password at all: their old hashes could not be moved.
  */
-export async function resetPassword(email: string, otp: string, password: string): Promise<void> {
+export async function resetPassword(
+  email: string,
+  otp: string,
+  password: string,
+): Promise<void> {
   const res = await authRequest("/email-otp/reset-password", {
     body: { email, otp, password },
   });
   if (res.status !== 200) throw failure(res, "Invalid or expired reset code", 400);
+}
+
+/** Check a signed-in user's password. Throws AuthError 403 when it is wrong. Leaves no session behind. */
+export async function checkPassword(email: string, password: string): Promise<void> {
+  const res = await authRequest<{ user?: BetterAuthUser }>("/sign-in/email", {
+    body: { email, password },
+  });
+  if (res.status >= 500) throw failure(res, "Could not check the password", 502);
+  if (res.status !== 200 || !res.sessionCookie) {
+    throw new AuthError("That password is not correct.", 403, "wrong_password");
+  }
+  await signOutSession(res.sessionCookie);
 }
 
 /** Change a signed-in user's password, checking the current one first. */
@@ -349,8 +379,8 @@ export async function resolveUserFromToken(token: string): Promise<ResolvedUser 
   // Admin authorization lives in admin_profiles: a row there is what makes an
   // account an admin. A database error must not silently demote an admin,
   // so it propagates (500) instead of reading as "not an admin".
-  const [adminRow] = await sql<{ officer_role: string | null }[]>`
-    SELECT officer_role FROM public.admin_profiles WHERE id = ${user.id}
+  const [adminRow] = await sql<{ officer_role: string | null; is_super_admin: boolean }[]>`
+    SELECT officer_role, is_super_admin FROM public.admin_profiles WHERE id = ${user.id}
   `;
   const isAdmin = !!adminRow;
 
@@ -360,6 +390,7 @@ export async function resolveUserFromToken(token: string): Promise<ResolvedUser 
     isAdmin,
     userId: user.id,
     officerRole: (adminRow?.officer_role as OfficerRole | null) ?? null,
+    isSuperAdmin: adminRow?.is_super_admin === true,
   };
 }
 

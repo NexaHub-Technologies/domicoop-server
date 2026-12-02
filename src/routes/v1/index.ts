@@ -5,7 +5,9 @@ import { memberRoutes } from "./members";
 import { adminRoutes } from "./admins";
 import { dashboardRoutes } from "./dashboard";
 import { contributionRoutes } from "./contributions";
+import { paymentRoutes } from "./payments";
 import { loanRoutes } from "./loans";
+import { moneyRoutes } from "./money";
 import { dividendRoutes } from "./dividends";
 import { messageRoutes } from "./messages";
 import { notificationRoutes } from "./notifications";
@@ -22,7 +24,9 @@ export const v1Routes = new Elysia({ prefix: "/v1" })
   .use(adminRoutes)
   .use(dashboardRoutes)
   .use(contributionRoutes)
+  .use(paymentRoutes)
   .use(loanRoutes)
+  .use(moneyRoutes)
   .use(dividendRoutes)
   .use(messageRoutes)
   .use(notificationRoutes)

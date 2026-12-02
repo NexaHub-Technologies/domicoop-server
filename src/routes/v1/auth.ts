@@ -1,11 +1,7 @@
 import Elysia, { t } from "elysia";
-import { waitUntil } from "@vercel/functions";
 import {
   AuthError,
   changePassword,
-  createUser,
-  deleteUser,
-  provisionAccount,
   refreshSession,
   requestPasswordReset,
   resetPassword,
@@ -16,11 +12,7 @@ import {
 import { sql } from "@/lib/db";
 import { authenticate } from "@/middleware/authenticate";
 import { authRateLimit } from "@/middleware/rateLimiter";
-import { NotificationService } from "@/services/notificationService";
-import {
-  assertRegistrationOpen,
-  RegistrationClosedError,
-} from "@/services/registrationWindow";
+import { issueConfirmation } from "@/services/money/confirm";
 
 /**
  * Authentication Routes
@@ -109,7 +101,8 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
         );
       }
 
-      const [adminRow] = await sql`SELECT id FROM admin_profiles WHERE id = ${session.user.id}`;
+      const [adminRow] =
+        await sql`SELECT id FROM admin_profiles WHERE id = ${session.user.id}`;
 
       return {
         access_token: session.access_token,
@@ -132,150 +125,21 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   )
 
   /**
-   * Register new account
+   * Retired. It made members without a paid fee. Use POST /v1/registration/intent
+   * and then /v1/registration/apply.
    *
-   * @deprecated Superseded by `POST /v1/registration/apply`, which collects the
-   * full MEM membership form and requires the registration and social fees to
-   * be paid and verified before an account exists. This route is kept only for
-   * app builds already in the field, and creates a member with
-   * `registration_fee_paid = false` so admins can see who still owes.
-   *
-   * It is now gated on the same registration window as the new route: an
-   * always-open back door would defeat the point of a time-boxed intake.
-   *
-   * Creates a new user account with email, password, and complete profile information.
-   * All profile fields are collected in a single registration call.
-   * Sends verification email if email confirmation is enabled.
-   *
+   * @deprecated
    * @route POST /auth/register
-   * @group Authentication
-   * @param {Object} body - Request body
-   * @param {string} body.email - User's email address
-   * @param {string} body.password - User's password (min 8 characters)
-   * @param {string} body.full_name - User's full name (min 2 characters)
-   * @param {string} body.phone - User's phone number
-   * @param {string} body.address - User's physical address
-   * @param {string} body.bank_name - Name of the user's bank
-   * @param {string} body.bank_account - User's bank account number
-   * @param {string} body.bank_code - Bank identification code
-   * @param {string} [body.avatar_url] - Optional URL to user's profile photo
-   * @param {string} [body.next_of_kin] - Optional next of kin contact information
-   * @returns {Object} 200 - Success response
-   * @returns {string} 200.message - Success message
-   * @returns {string} 200.user_id - Created user UUID
-   * @returns {string} 200.email - User email
-   * @returns {Error} 400 - Validation error or email already exists
-   * @returns {Error} 403 - Registration is not currently open (body carries `reason`)
-   *
-   * @example
-   * ```typescript
-   * // Request
-   * POST /auth/register
-   * {
-   *   "email": "newuser@example.com",
-   *   "password": "password123",
-   *   "full_name": "John Doe",
-   *   "phone": "+1234567890",
-   *   "address": "123 Main Street, City",
-   *   "bank_name": "First National Bank",
-   *   "bank_account": "1234567890",
-   *   "bank_code": "FNB001",
-   *   "avatar_url": "https://example.com/avatars/user.jpg",
-   *   "next_of_kin": "Jane Doe - +0987654321"
-   * }
-   *
-   * // Success Response
-   * {
-   *   "message": "Registration successful. Your application is pending admin approval.",
-   *   "user_id": "uuid",
-   *   "email": "newuser@example.com"
-   * }
-   * ```
+   * @returns {Error} 410 - Always
    */
-  .post(
-    "/register",
-    async ({ body, set }) => {
-      try {
-        await assertRegistrationOpen();
-      } catch (err) {
-        if (err instanceof RegistrationClosedError) {
-          set.status = 403;
-          return { error: err.message, reason: err.reason };
-        }
-        throw err;
-      }
-
-      let user;
-      try {
-        user = await createUser({
-          email: body.email,
-          password: body.password,
-          name: body.full_name,
-        });
-      } catch (err) {
-        set.status = 400;
-        throw new Error(err instanceof AuthError ? err.message : "Could not create the account");
-      }
-
-      try {
-        await provisionAccount(sql, user, "member", {
-          full_name: body.full_name,
-          phone: body.phone,
-          address: body.address,
-          bank_name: body.bank_name,
-          bank_account: body.bank_account,
-          bank_code: body.bank_code,
-          avatar_url: body.avatar_url,
-          next_of_kin: body.next_of_kin,
-        });
-      } catch (err) {
-        // No profile means no usable account: remove the login so the
-        // applicant can try again with the same email.
-        console.error(`[Register] Could not create the profile for ${user.id}:`, err);
-        await deleteUser(user.id).catch(() => {});
-        set.status = 500;
-        throw new Error("Could not create the account");
-      }
-
-      // Surface the new pending application on the admin dashboard;
-      // never let a notification failure fail registration
-      // Not awaited, so the response isn't held up. On Vercel, waitUntil keeps
-      // the instance alive until it settles. Elsewhere it is a no-op.
-      waitUntil(
-        NotificationService.getInstance()
-          .notify({
-            userIds: [],
-            type: "security",
-            title: "New member application",
-            body: `${body.full_name} has registered and is awaiting approval.`,
-            data: { event: "member_registered", member_id: user.id },
-            notifyAdmins: true,
-            pushAdmins: true,
-          })
-          .catch((err) => console.error("Failed to notify admins of registration:", err)),
-      );
-
-      return {
-        message: "Registration successful. Your application is pending admin approval.",
-        user_id: user.id,
-        email: user.email,
-      };
-    },
-    {
-      body: t.Object({
-        email: t.String({ format: "email" }),
-        password: t.String({ minLength: 8 }),
-        full_name: t.String({ minLength: 2 }),
-        phone: t.String(),
-        address: t.String(),
-        bank_name: t.String(),
-        bank_account: t.String(),
-        bank_code: t.String(),
-        avatar_url: t.Optional(t.String()),
-        next_of_kin: t.Optional(t.String()),
-      }),
-    },
-  )
+  .post("/register", ({ set }) => {
+    set.status = 410;
+    return {
+      error:
+        "Please update the app to register. Registration now starts with the fee payment.",
+      reason: "update_required",
+    };
+  })
 
   /**
    * Refresh access token
@@ -321,7 +185,9 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
         };
       } catch (err) {
         set.status = 401;
-        throw new Error(err instanceof AuthError ? err.message : "Invalid or expired refresh token");
+        throw new Error(
+          err instanceof AuthError ? err.message : "Invalid or expired refresh token",
+        );
       }
     },
     { body: t.Object({ refresh_token: t.String() }) },
@@ -447,7 +313,9 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
         await resetPassword(body.email, body.otp, body.password);
       } catch (err) {
         set.status = 400;
-        throw new Error(err instanceof AuthError ? err.message : "Invalid or expired reset code");
+        throw new Error(
+          err instanceof AuthError ? err.message : "Invalid or expired reset code",
+        );
       }
       return { success: true };
     },
@@ -520,6 +388,34 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
         new_password: t.String({ minLength: 8 }),
       }),
     },
+  )
+
+  /**
+   * Enter the password again before an action that moves money or power.
+   * Send the returned token in the x-money-confirm header for five minutes.
+   *
+   * @route POST /auth/confirm-password
+   * @group Authentication
+   * @security Bearer
+   * @returns {string} 200.confirm_token
+   * @returns {Error} 403 - Wrong password
+   */
+  .post(
+    "/confirm-password",
+    async ({ body, user, set }) => {
+      try {
+        return await issueConfirmation({
+          id: user!.id,
+          email: user!.email,
+          password: body.password,
+        });
+      } catch (err) {
+        if (!(err instanceof AuthError)) throw err;
+        set.status = err.status;
+        return { error: err.message, reason: err.code ?? "wrong_password" };
+      }
+    },
+    { body: t.Object({ password: t.String({ minLength: 1 }) }) },
   )
 
   /**

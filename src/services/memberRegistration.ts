@@ -1,7 +1,11 @@
 import { waitUntil } from "@vercel/functions";
 import { AuthError, createUser, deleteUser, provisionAccount } from "@/lib/auth";
-import { defined, isUniqueViolation, sql } from "@/lib/db";
-import { paystack } from "@/lib/paystack";
+import { defined, sql } from "@/lib/db";
+import { MoneyError, REFERENCE } from "@/services/money/core";
+import { creditRegistration } from "@/services/money/credit";
+import { type Intent } from "@/services/money/intents";
+import { acct, debit } from "@/services/money/ledger";
+import { verifyAndSettle } from "@/services/money/settle";
 import { NotificationService } from "@/services/notificationService";
 import {
   assertRegistrationOpen,
@@ -59,74 +63,66 @@ export class RegistrationError extends Error {
   }
 }
 
+/** Two applications tried to spend one payment; the other was first. */
+class ReferenceUsed extends Error {}
+
 /** Total payable in whole Naira for a window. Kept in one place — the client renders the same breakdown. */
 export function registrationTotal(window: RegistrationWindowRow): number {
   return Number(window.registration_fee) + Number(window.social_fee);
 }
 
-/**
- * Confirm the applicant actually paid, independently of anything the client
- * told us.
- *
- * Two units meet here and it is the usual place to get it wrong: Paystack
- * reports `amount` in kobo, while the window's fees are whole Naira
- * (docs/currency-contract.md). Compare in kobo.
- */
-async function verifyRegistrationPayment(
-  reference: string,
-  window: RegistrationWindowRow,
-): Promise<{
-  amountKobo: number;
-  amountNaira: number;
-  channel: string | null;
-  paidAt: string;
-}> {
-  // Cheap pre-check for a clean 409. transactions.paystack_ref is UNIQUE, so
-  // the insert further down is the real guard against a concurrent replay.
-  const [existing] = await sql`SELECT id FROM transactions WHERE paystack_ref = ${reference}`;
+const badReference = (reference: string) =>
+  new RegistrationError(
+    402,
+    "verification_failed",
+    `We could not find that payment. Reference: ${reference}`,
+  );
 
-  if (existing) {
+/**
+ * The applicant's own paid fee. The reference was made by
+ * POST /registration/intent for this email, so nobody else's payment fits, and
+ * the price is the one that was shown then.
+ */
+async function paidIntent(reference: string, email: string): Promise<Intent> {
+  if (!REFERENCE.test(reference)) throw badReference(reference);
+  const find = async () => {
+    const [row] = await sql<Intent[]>`
+      SELECT * FROM payment_intents
+       WHERE reference = ${reference} AND purpose = 'registration' AND email = ${email}
+    `;
+    return row;
+  };
+  let intent = await find();
+  if (!intent) throw badReference(reference);
+
+  if (intent.status === "open") {
+    try {
+      await verifyAndSettle(intent, { kind: "system" });
+    } catch (err) {
+      if (!(err instanceof MoneyError)) throw err;
+      throw new RegistrationError(
+        err.status === 503 ? 503 : 402,
+        err.reason === "payment_not_successful" ? err.reason : "verification_failed",
+        `${err.message} Reference: ${reference}`,
+      );
+    }
+    intent = await find();
+  }
+  if (intent.status === "used") {
     throw new RegistrationError(
       409,
       "reference_already_used",
       "This payment reference has already been used for a registration.",
     );
   }
-
-  let charge: Awaited<ReturnType<typeof paystack.verifyTransaction>>;
-  try {
-    charge = await paystack.verifyTransaction(reference);
-  } catch (err) {
-    throw new RegistrationError(
-      402,
-      "verification_failed",
-      `We could not confirm that payment with Paystack. Reference: ${reference}`,
-    );
-  }
-
-  if (charge.status !== "success") {
-    throw new RegistrationError(
-      402,
-      "payment_not_successful",
-      `That payment did not complete (${charge.gateway_response ?? charge.status}). Reference: ${reference}`,
-    );
-  }
-
-  const expectedKobo = Math.round(registrationTotal(window) * 100);
-  if (charge.amount !== expectedKobo) {
+  if (intent.status !== "paid") {
     throw new RegistrationError(
       422,
       "amount_mismatch",
-      `The amount paid (₦${(charge.amount / 100).toLocaleString()}) does not match the registration fee of ₦${registrationTotal(window).toLocaleString()}. Reference: ${reference}`,
+      `We received your payment but it needs to be checked by the office. Your money is safe. Reference: ${reference}`,
     );
   }
-
-  return {
-    amountKobo: charge.amount,
-    amountNaira: charge.amount / 100,
-    channel: charge.channel ?? null,
-    paidAt: charge.paid_at ?? new Date().toISOString(),
-  };
+  return intent;
 }
 
 /**
@@ -147,7 +143,7 @@ async function verifyRegistrationPayment(
 export async function precheckApplication(input: {
   email: string;
   monthly_subscription?: number;
-}): Promise<void> {
+}): Promise<RegistrationWindowRow> {
   const window = await assertRegistrationOpen();
 
   if (input.monthly_subscription !== undefined) {
@@ -170,6 +166,7 @@ export async function precheckApplication(input: {
       "An account already exists for that email address. Sign in instead, or use a different email.",
     );
   }
+  return window;
 }
 
 /** Shared by the precheck and the real registration so the two cannot drift apart. */
@@ -195,20 +192,24 @@ export const signedSignatureUrl = signedDocumentUrl;
  * Turn a paid application into a pending member account.
  *
  * Order matters. Everything that can reject the applicant runs BEFORE the
- * account exists (window open, payment verified, reference unused).
+ * account exists (payment verified, reference theirs and unused).
  *
- * The profile, the registration stamp and the ledger row are written in one
+ * The profile, the registration stamp and the ledger entry are written in one
  * transaction. If any of them fails, the new login is deleted again and the
- * payment reference stays unused, so the applicant can retry with the same
- * reference instead of ending up with a half-made account. The ledger row's
- * UNIQUE paystack_ref is what stops two concurrent registrations from
- * spending one payment. Everything after that (notifications) is best-effort.
+ * payment stays unused, so the applicant can retry with the same reference.
+ * Marking the intent "used" is what stops two registrations from spending one
+ * payment. Everything after that (notifications) is best-effort.
  */
 export async function registerMember(
   application: MembershipApplication,
 ): Promise<RegistrationResult> {
-  const window = await assertRegistrationOpen();
-  const payment = await verifyRegistrationPayment(application.payment_reference, window);
+  // A paid place stays good even if the intake closes or fills in between, so
+  // nobody is charged and then turned away.
+  const email = application.email.trim().toLowerCase();
+  const intent = await paidIntent(application.payment_reference, email);
+  const [window] = await sql<RegistrationWindowRow[]>`
+    SELECT * FROM registration_windows WHERE id = ${intent.window_id}
+  `;
 
   if (application.monthly_subscription !== undefined) {
     assertSubscriptionInRange(application.monthly_subscription, window);
@@ -266,43 +267,52 @@ export async function registerMember(
         UPDATE profiles SET ${tx(
           defined({
             registration_window_id: window.id,
-            registration_fee_paid: true,
-            registration_ref: application.payment_reference,
-            registration_paid_at: payment.paidAt,
             signature_url: signaturePath ?? undefined,
           }),
         )}
         WHERE id = ${userId}
       `;
 
-      await tx`
-        INSERT INTO transactions ${tx({
-          paystack_ref: application.payment_reference,
-          member_id: userId,
-          // transactions.amount is kobo: it mirrors Paystack's raw ledger,
-          // unlike contributions.amount, which is whole Naira. See
-          // docs/currency-contract.md.
-          amount: payment.amountKobo,
-          type: "registration",
-          status: "success",
-          channel: payment.channel,
-          description: `Membership registration — ${window.name}`,
-          metadata: tx.json({
+      // The money moves from "unmatched" to the fee accounts, once.
+      const [claimed] = await tx`
+        UPDATE payment_intents SET status = 'used', member_id = ${userId}
+         WHERE id = ${intent.id} AND status = 'paid'
+        RETURNING id
+      `;
+      if (!claimed) throw new ReferenceUsed();
+      const amountKobo = Number(intent.amount_kobo);
+      await creditRegistration(
+        tx,
+        {
+          reference: intent.reference,
+          key: `match:${intent.reference}`,
+          amountKobo,
+          from: [debit(acct.unmatched, amountKobo)],
+          paidAt: intent.paid_at ?? new Date().toISOString(),
+          channel: "paystack",
+          actor: { kind: "user", id: userId },
+          metadata: {
             purpose: "registration",
             window_id: window.id,
             window_name: window.name,
-            registration_fee: Number(window.registration_fee),
-            social_fee: Number(window.social_fee),
-            amount_naira: payment.amountNaira,
-          }),
-        })}
-      `;
+          },
+        },
+        {
+          memberId: userId,
+          socialKobo: Number(intent.details.social_fee_kobo ?? 0),
+          windowId: window.id,
+          description: `Membership registration — ${window.name}`,
+        },
+      );
     });
   } catch (error) {
     await deleteUser(userId).catch((err) =>
-      console.error(`[Registration] Could not remove login ${userId} after a failed registration:`, err),
+      console.error(
+        `[Registration] Could not remove login ${userId} after a failed registration:`,
+        err,
+      ),
     );
-    if (isUniqueViolation(error, "transactions_paystack_ref_key")) {
+    if (error instanceof ReferenceUsed) {
       throw new RegistrationError(
         409,
         "reference_already_used",

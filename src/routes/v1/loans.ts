@@ -5,14 +5,20 @@ import { requireActive } from "@/middleware/requireActive";
 import { isUniqueViolation, sql, type Row } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { paginationQS, paginate, uuidParam } from "@/utils/validators";
+import { notifyLoanApproved } from "@/services/loanApproval";
+import { getSettings, MoneyError, toKobo, type MoneySettings } from "@/services/money/core";
+import { requireConfirm } from "@/services/money/confirm";
+import { currentMonth } from "@/services/money/intents";
 import {
-  disburseLoan,
-  finalizeDisbursementOtp,
-  resendDisbursementOtp,
-  notifyLoanApproved,
-} from "@/services/loanDisbursement";
+  checkPayout,
+  confirmOtp,
+  loanPayout,
+  payLoan,
+  resendOtp,
+  type Payout,
+} from "@/services/money/payouts";
+import { verifyForMember } from "@/services/money/settle";
 import { MIN_TENURE_MONTHS, MAX_TENURE_MONTHS, isTenureInRange } from "@/services/loanTerms";
-import { processLoanRepayment, RepaymentResult } from "@/services/loanRepayment";
 import { NotificationService } from "@/services/notificationService";
 import { requireOfficer } from "@/middleware/requireOfficer";
 import { buildSchedule, installmentCount } from "@/services/loanSchedule";
@@ -21,6 +27,118 @@ import { uploadSignature, signedDocumentUrl } from "@/services/signatures";
 import { renderLoanBond } from "@/services/loanBond";
 
 type Loan = Row<"loans">;
+
+/** A loan in any of these states counts as open. The database enforces one per member. */
+const OPEN_LOAN = [
+  "pending",
+  "under_review",
+  "approved",
+  "disbursed",
+  "repaying",
+  "disbursement_failed",
+];
+
+/** What a member sees of their own loans. Transfer codes and staff notes are not theirs. */
+const MEMBER_LOAN_COLUMNS = [
+  "id",
+  "member_id",
+  "amount_requested",
+  "amount_approved",
+  "amount_in_words",
+  "purpose",
+  "type",
+  "status",
+  "interest_rate",
+  "tenure_months",
+  "monthly_repayment",
+  "balance",
+  "grace_months",
+  "first_installment_on",
+  "due_date",
+  "approved_at",
+  "disbursed_at",
+  "bond_signed_at",
+  "bond_cancelled_at",
+  "created_at",
+  "updated_at",
+];
+
+/** How much a member may ask for, in naira. */
+async function loanLimits(memberId: string, settings: MoneySettings) {
+  if (settings.loan_savings_multiple === null) {
+    return { min: settings.loan_min_amount, max: settings.loan_max_amount };
+  }
+  const [{ saved }] = await sql<{ saved: number }[]>`
+    SELECT coalesce(sum(coalesce(shares, 0) + coalesce(savings, 0)), 0) AS saved
+      FROM contributions WHERE member_id = ${memberId} AND payment_status = 'success'
+  `;
+  return {
+    min: settings.loan_min_amount,
+    max: Math.min(settings.loan_max_amount, Number(saved) * settings.loan_savings_multiple),
+  };
+}
+
+/** The payout in progress for a loan. */
+async function movingPayout(loanId: string): Promise<Payout> {
+  const payout = await loanPayout(loanId);
+  if (!payout) {
+    throw new MoneyError(
+      409,
+      "no_payout",
+      "No payout has been started for this loan. Disburse first.",
+    );
+  }
+  return payout;
+}
+
+/** A payout, in the words the loan screens use. */
+function payoutReply(payout: Payout) {
+  const base = {
+    payout_id: payout.id,
+    payout_status: payout.status,
+    paystack_transfer_ref: payout.reference,
+  };
+  switch (payout.status) {
+    case "done":
+      return {
+        ...base,
+        success: true,
+        status: "disbursed",
+        disbursed_at: payout.done_at,
+        message: "Loan disbursed successfully",
+      };
+    case "failed":
+    case "reversed":
+      return {
+        ...base,
+        success: false,
+        status: "disbursement_failed",
+        message: payout.error ?? "The transfer did not go through. Nothing was sent.",
+      };
+    case "otp":
+      return {
+        ...base,
+        success: true,
+        status: "pending_otp",
+        message: "Enter the code sent to the business phone.",
+      };
+    case "unknown":
+      return {
+        ...base,
+        success: true,
+        status: "unknown",
+        message:
+          "Paystack did not confirm the transfer. Do not send it again. Check it in a few minutes.",
+      };
+    default:
+      return {
+        ...base,
+        success: true,
+        status: "sent",
+        message: "The transfer is on its way. It will be confirmed soon.",
+      };
+  }
+}
 
 /** A concurrent signature changed the loan between the check and the write. */
 class SignConflict extends Error {}
@@ -33,19 +151,38 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
 
   // (tabs)/loans.tsx → GET /loans/me
   .get("/me", async ({ userId }) => {
-    return await sql`SELECT * FROM loans WHERE member_id = ${userId!} ORDER BY created_at DESC`;
+    return await sql`
+      SELECT ${sql(MEMBER_LOAN_COLUMNS)} FROM loans WHERE member_id = ${userId!} ORDER BY created_at DESC
+    `;
+  })
+
+  // The terms and limits the app shows before applying. One source: money_settings.
+  .get("/terms", async () => {
+    const settings = await getSettings();
+    return {
+      interest_rate: settings.loan_interest_rate,
+      min_amount: settings.loan_min_amount,
+      max_amount: settings.loan_max_amount,
+      savings_multiple: settings.loan_savings_multiple,
+      min_contribution_months: settings.loan_min_months,
+      min_tenure_months: MIN_TENURE_MONTHS,
+      max_tenure_months: MAX_TENURE_MONTHS,
+    };
   })
 
   // transactions/apply-for-loan.tsx → POST /loans/apply
   .post(
     "/apply",
     async ({ userId, body, set }) => {
-      const [{ count: verifiedCount }] = await sql<{ count: number }[]>`
-        SELECT count(*)::int AS count FROM contributions
-         WHERE member_id = ${userId!} AND payment_status = 'success'
-      `;
-      const requiredCount = 3;
+      const settings = await getSettings();
 
+      // Months, not payments: three payments in one day are one month.
+      const [{ months: verifiedCount }] = await sql<{ months: number }[]>`
+        SELECT count(DISTINCT month)::int AS months FROM contributions
+         WHERE member_id = ${userId!} AND payment_status = 'success'
+           AND month <= ${currentMonth()}
+      `;
+      const requiredCount = settings.loan_min_months;
       if (verifiedCount < requiredCount) {
         set.status = 403;
         return {
@@ -59,89 +196,78 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         };
       }
 
+      toKobo(body.amount);
+      const limits = await loanLimits(userId!, settings);
+      if (body.amount < limits.min || body.amount > limits.max) {
+        set.status = 422;
+        return {
+          success: false,
+          reason: "amount_out_of_range",
+          error: `You can ask for between ₦${limits.min.toLocaleString()} and ₦${limits.max.toLocaleString()}.`,
+          min_amount: limits.min,
+          max_amount: limits.max,
+        };
+      }
+
       const [existing] = await sql<{ id: string }[]>`
         SELECT id FROM loans
-         WHERE member_id = ${userId!}
-           AND status IN ('pending', 'under_review', 'approved', 'disbursed', 'repaying')
+         WHERE member_id = ${userId!} AND status = ANY(${OPEN_LOAN}::text[])
          ORDER BY created_at DESC
          LIMIT 1
       `;
 
-      if (existing) {
+      const alreadyOpen = (id?: string) => {
         set.status = 409;
+        return { success: false, reason: "active_loan_exists", active_loan_id: id };
+      };
+      if (existing) return alreadyOpen(existing.id);
+
+      // The form must name the account the member really uses, because that is
+      // where the money will go.
+      const [profile] = await sql<{ bank_account: string | null; bank_code: string | null }[]>`
+        SELECT bank_account, bank_code FROM profiles WHERE id = ${userId!}
+      `;
+      if (profile?.bank_account !== body.applicant_bank_account) {
+        set.status = 422;
         return {
           success: false,
-          reason: "active_loan_exists",
-          active_loan_id: existing.id,
+          reason: "bank_account_differs",
+          error:
+            "The bank account on the form is not the one on your profile. Update your profile first, then apply.",
         };
       }
 
-      const [data] = await sql<Loan[]>`
-        INSERT INTO loans ${sql({
-          member_id: userId!,
-          amount_requested: body.amount,
-          purpose: body.purpose,
-          type: body.type,
-          tenure_months: body.tenure_months,
-          status: "pending",
-          // Part A item 5. Derived, never taken from the client: the words and
-          // the figure sit side by side on a signed instrument, so the two must
-          // not be able to disagree.
-          amount_in_words: amountInWords(body.amount),
-          // Snapshots. The bond is a legal record of what was signed, so a
-          // profile edited next year must not rewrite a deed.
-          applicant_address: body.applicant_address,
-          applicant_bank_name: body.applicant_bank_name,
-          applicant_bank_account: body.applicant_bank_account,
-          applicant_phone: body.applicant_phone,
-        })}
-        RETURNING *
-      `;
-
-      // Signatures and guarantors are what make this a valid Part A/Part B. If
-      // either fails the application is not merely incomplete, it is void — so
-      // the loan row is removed rather than left as a half-formed application
-      // an officer might approve.
+      // Signatures and guarantors are what make this a valid Part A/Part B.
+      // Without all of them the application is void, so the files are stored
+      // first and the loan is only saved together with its guarantors.
+      const loanId = crypto.randomUUID();
+      let borrowerPath: string | null;
+      let guarantorRows;
       try {
-        const borrowerPath = await uploadSignature(
-          `loans/${data.id}/borrower.png`,
+        borrowerPath = await uploadSignature(
+          `loans/${loanId}/borrower.png`,
           body.borrower_signature,
         );
         if (!borrowerPath) throw new Error("Could not store the borrower signature");
 
-        const guarantorRows = await Promise.all(
+        guarantorRows = await Promise.all(
           body.guarantors.map(async (g, i) => ({
-            loan_id: data.id,
+            loan_id: loanId,
             position: i + 1,
             full_name: g.full_name,
             bank_name: g.bank_name,
             bank_account: g.bank_account,
             phone: g.phone,
             signature_url: await uploadSignature(
-              `loans/${data.id}/guarantor-${i + 1}.png`,
+              `loans/${loanId}/guarantor-${i + 1}.png`,
               g.signature,
             ),
             signed_at: new Date().toISOString(),
           })),
         );
-
         const missing = guarantorRows.filter((g) => !g.signature_url).length;
-        if (missing > 0) {
-          throw new Error(`Could not store ${missing} guarantor signature(s)`);
-        }
-
-        await sql.begin(async (tx) => {
-          await tx`INSERT INTO loan_guarantors ${tx(guarantorRows)}`;
-          await tx`
-            UPDATE loans
-               SET borrower_signature_url = ${borrowerPath}, bond_signed_at = now()
-             WHERE id = ${data.id}
-          `;
-        });
+        if (missing > 0) throw new Error(`Could not store ${missing} guarantor signature(s)`);
       } catch (err) {
-        await sql`DELETE FROM loans WHERE id = ${data.id}`.catch((e) =>
-          console.error(`[Loans] Could not remove incomplete application ${data.id}:`, e),
-        );
         set.status = 422;
         return {
           success: false,
@@ -153,11 +279,45 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         };
       }
 
-      return data;
+      try {
+        return await sql.begin(async (tx) => {
+          const [row] = await tx<Loan[]>`
+            INSERT INTO loans ${tx({
+              id: loanId,
+              member_id: userId!,
+              amount_requested: body.amount,
+              purpose: body.purpose,
+              type: body.type,
+              tenure_months: body.tenure_months,
+              status: "pending",
+              // Part A item 5. Derived, never taken from the client: the words
+              // and the figure sit side by side on a signed instrument, so the
+              // two must not be able to disagree.
+              amount_in_words: amountInWords(body.amount),
+              // Snapshots. The bond is a legal record of what was signed, so a
+              // profile edited next year must not rewrite a deed.
+              applicant_address: body.applicant_address,
+              applicant_bank_name: body.applicant_bank_name,
+              applicant_bank_account: body.applicant_bank_account,
+              applicant_bank_code: profile.bank_code,
+              applicant_phone: body.applicant_phone,
+              borrower_signature_url: borrowerPath,
+            })}
+            RETURNING *
+          `;
+          await tx`UPDATE loans SET bond_signed_at = now() WHERE id = ${loanId}`;
+          await tx`INSERT INTO loan_guarantors ${tx(guarantorRows)}`;
+          return row;
+        });
+      } catch (error) {
+        // Two applications at the same moment: the database keeps one.
+        if (isUniqueViolation(error, "loans_one_open_per_member")) return alreadyOpen();
+        throw error;
+      }
     },
     {
       body: t.Object({
-        amount: t.Number({ minimum: 1000 }),
+        amount: t.Number({ exclusiveMinimum: 0 }),
         purpose: t.String({ minLength: 10 }),
         type: t.Union([
           t.Literal("emergency"),
@@ -269,6 +429,13 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         })),
       );
 
+      if (!isAdmin) {
+        data.paystack_transfer_ref = null;
+        data.transfer_code = null;
+        data.recipient_code = null;
+        data.admin_notes = null;
+      }
+
       // bond_url is an object path in a private bucket. A bare path is useless
       // to a client and a permanent URL would defeat the point, so hand back a
       // short-lived signed one.
@@ -281,62 +448,34 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
     { params: uuidParam },
   )
 
-  // POST /loans/:id/repayment - Verify a Paystack payment server-side and apply
-  // it to the loan. The client sends only the transaction reference; amount and
-  // status come from Paystack, never from the client.
+  // POST /loans/:id/repayment - The reference must come from POST
+  // /payments/intents, belong to the caller, and be for this loan.
   .post(
     "/:id/repayment",
     async ({ params, body, userId, set }) => {
-      const result = await processLoanRepayment(params.id, userId!, body.reference);
-
-      switch (result.result) {
-        case RepaymentResult.LoanNotFound:
-          set.status = 404;
-          return { success: false, reason: "loan_not_found" };
-        case RepaymentResult.ReferenceNotFound:
-          set.status = 404;
-          return {
-            success: false,
-            reason: "reference_not_found",
-            message: result.message,
-          };
-        case RepaymentResult.PaymentNotSuccessful:
-          set.status = 402;
-          return {
-            success: false,
-            reason: "payment_not_successful",
-            status: result.paystack_status,
-          };
-        case RepaymentResult.UnsupportedCurrency:
-          set.status = 422;
-          return {
-            success: false,
-            reason: "unsupported_currency",
-            currency: result.currency,
-          };
-        case RepaymentResult.AlreadyProcessed:
-          return {
-            success: true,
-            already_processed: true,
-            loan_id: result.loan_id,
-            remaining_balance: result.remaining_balance,
-            status: result.loan_status,
-          };
-        case RepaymentResult.Success:
-          return {
-            success: true,
-            loan_id: result.loan_id,
-            amount_paid: result.amount_paid,
-            remaining_balance: result.remaining_balance,
-            status: result.loan_status,
-          };
+      try {
+        const paid = await verifyForMember(userId!, body.reference, {
+          purpose: "loan_repayment",
+          loanId: params.id,
+        });
+        return {
+          success: paid.credited,
+          ...(paid.already && { already_processed: true }),
+          ...(!paid.credited && { reason: "being_checked" }),
+          loan_id: params.id,
+          amount_paid: paid.amount,
+          remaining_balance: Number(paid.loan?.balance ?? 0),
+          status: paid.loan?.status,
+        };
+      } catch (err) {
+        if (!(err instanceof MoneyError)) throw err;
+        set.status = err.status;
+        return { success: false, reason: err.reason, message: err.message, ...err.details };
       }
     },
     {
       params: uuidParam,
-      body: t.Object({
-        reference: t.String({ minLength: 1 }),
-      }),
+      body: t.Object({ reference: t.String({ minLength: 1, maxLength: 200 }) }),
     },
   )
 
@@ -369,27 +508,6 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
   )
 
   /**
-   * Record a decision on a loan
-   *
-   * Approving computes the repayment terms and tells the member. The terms are
-   * flat-rate, not amortised: the cooperative charges `rate`% of the principal
-   * once, so `total = principal × (1 + rate/100)` and every month is
-   * `total / tenure`.
-   *
-   * Only a loan awaiting a decision may be approved or rejected. Without that
-   * gate, PATCHing `approved` onto a loan that is already disbursed or
-   * repaying would recompute `balance` from the principal and silently erase
-   * every repayment made against it — and send a second "Loan Approved" for a
-   * loan the member has been paying off for months.
-   *
-   * @route PATCH /loans/:id/process
-   * @group Loans
-   * @returns {Object} 200 - The updated loan
-   * @returns {Error} 404 - Loan not found
-   * @returns {Error} 409 - Loan is past the point where it can be decided
-   * @returns {Error} 422 - Approving without the terms the decision needs
-   */
-  /**
    * Record a non-approval decision on a loan
    *
    * Approval lives on POST /loans/:id/sign, which requires an officer of the
@@ -410,12 +528,26 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
     async ({ params, body, userId, set }) => {
       const DECIDABLE_FROM = ["pending", "under_review"];
 
-      const [data] = await sql<Loan[]>`
-        UPDATE loans
-           SET status = ${body.status}, admin_notes = ${body.admin_notes ?? null}, updated_at = now()
-         WHERE id = ${params.id} AND status = ANY(${DECIDABLE_FROM}::text[])
-        RETURNING *
-      `;
+      const data = await sql.begin(async (tx) => {
+        const [row] = await tx<Loan[]>`
+          UPDATE loans
+             SET status = ${body.status}, admin_notes = ${body.admin_notes ?? null}, updated_at = now()
+           WHERE id = ${params.id} AND status = ANY(${DECIDABLE_FROM}::text[])
+          RETURNING *
+        `;
+        if (row) {
+          await writeAuditLog(
+            {
+              actor_id: userId!,
+              action: `loan_${body.status}`,
+              entity: "loans",
+              entity_id: params.id,
+            },
+            tx,
+          );
+        }
+        return row;
+      });
 
       if (!data) {
         const [existing] = await sql<Loan[]>`SELECT * FROM loans WHERE id = ${params.id}`;
@@ -434,13 +566,6 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
           current_status: existing.status,
         };
       }
-
-      await writeAuditLog({
-        actor_id: userId!,
-        action: `loan_${body.status}`,
-        entity: "loans",
-        entity_id: params.id,
-      });
 
       // Best-effort: the decision is committed. Throwing here would hand the
       // admin a 500 for work that succeeded, and their retry would take the
@@ -522,6 +647,25 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
         };
       }
 
+      // Nobody decides about their own loan, or signs the day they get the office.
+      if (loan.member_id === userId) {
+        set.status = 403;
+        return { error: "You cannot sign your own loan.", reason: "own_loan" };
+      }
+      const settings = await getSettings();
+      const [office] = await sql<{ waiting: boolean }[]>`
+        SELECT coalesce(office_assigned_at > now() - make_interval(hours => ${settings.office_wait_hours}), false)
+               AS waiting
+          FROM admin_profiles WHERE id = ${userId!}
+      `;
+      if (office?.waiting) {
+        set.status = 403;
+        return {
+          error: `You were given this office less than ${settings.office_wait_hours} hours ago. You can sign after that.`,
+          reason: "office_too_new",
+        };
+      }
+
       // The first officer sets the terms; the second inherits whatever is on
       // record, so a countersignature cannot silently change the amount.
       const existingSignatures = await sql<Row<"loan_approvals">[]>`
@@ -554,9 +698,32 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
               max_tenure_months: MAX_TENURE_MONTHS,
             };
           }
+          toKobo(body.amount_approved);
+          if (
+            body.amount_approved > Number(loan.amount_requested) ||
+            body.amount_approved > settings.loan_max_amount
+          ) {
+            set.status = 422;
+            return {
+              error: `The approved amount cannot be more than the ₦${Math.min(Number(loan.amount_requested), settings.loan_max_amount).toLocaleString()} allowed for this loan.`,
+              reason: "more_than_requested",
+            };
+          }
+          // One rate for everyone. A different one has to be changed in the settings.
+          if (
+            body.interest_rate !== undefined &&
+            body.interest_rate !== settings.loan_interest_rate
+          ) {
+            set.status = 422;
+            return {
+              error: `The interest rate is ${settings.loan_interest_rate}%. It can only be changed in the money settings.`,
+              reason: "wrong_interest_rate",
+              interest_rate: settings.loan_interest_rate,
+            };
+          }
           terms = {
             amount_approved: body.amount_approved,
-            interest_rate: body.interest_rate ?? 5,
+            interest_rate: settings.loan_interest_rate,
             tenure_months: body.tenure_months,
           };
         } else {
@@ -620,6 +787,17 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
             })}
           `;
 
+          await writeAuditLog(
+            {
+              actor_id: userId!,
+              action: `loan_sign_${body.action}`,
+              entity: "loans",
+              entity_id: params.id,
+              metadata: { officer_role: role, ...(terms ?? {}) },
+            },
+            tx,
+          );
+
           const signedRoles = new Set([...current.map((a) => a.officer_role), role]);
           const bothSigned = signedRoles.has("secretary") && signedRoles.has("president");
           if (!bothSigned) return { kind: "awaiting", signedRoles };
@@ -679,20 +857,21 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
             reason: "already_signed",
           };
         }
+        // Same person, other office: the two signatures must be two people.
+        if (isUniqueViolation(error, "loan_approvals_one_per_person")) {
+          set.status = 403;
+          return {
+            error:
+              "You have already signed this loan. The other signature must be someone else's.",
+            reason: "same_person",
+          };
+        }
         if (error instanceof SignConflict) {
           set.status = 409;
           return { error: error.message, reason: "concurrent_signature" };
         }
         throw error;
       }
-
-      await writeAuditLog({
-        actor_id: userId!,
-        action: `loan_sign_${body.action}`,
-        entity: "loans",
-        entity_id: params.id,
-        metadata: { officer_role: role, ...(terms ?? {}) },
-      });
 
       const signatures = [...outcome.signedRoles];
 
@@ -762,9 +941,8 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
       };
     },
     {
-      // Scoped to this route only — disbursement and repayment stay open to any
-      // admin. Returning a value from beforeHandle short-circuits the handler.
-      beforeHandle: requireOfficer,
+      // Returning a value from beforeHandle short-circuits the handler.
+      beforeHandle: [requireOfficer, requireConfirm],
       params: uuidParam,
       body: t.Object({
         action: t.Union([t.Literal("approve"), t.Literal("cancel_bond")]),
@@ -776,208 +954,76 @@ export const loanRoutes = new Elysia({ prefix: "/loans" })
     },
   )
 
+  /**
+   * Pay out a signed loan. The payer must not have signed it. Pressing twice,
+   * or two people pressing together, sends one transfer.
+   *
+   * @route POST /loans/:id/disburse
+   * @group Loans
+   */
   .post(
     "/:id/disburse",
-    async ({ params, userId, set }) => {
-      const [loan] = await sql<{ id: string; status: string; amount_approved: number | null }[]>`
-        SELECT id, status, amount_approved FROM loans WHERE id = ${params.id}
-      `;
-
-      if (!loan) {
-        set.status = 404;
-        throw new Error("Loan not found");
-      }
-
-      // Approved loans disburse; failed ones may be retried once the cause
-      // (e.g. bad bank details) is fixed. Anything else is past disbursement.
-      if (!["approved", "disbursement_failed"].includes(loan.status)) {
-        set.status = 409;
-        throw new Error(
-          `Loan must be in 'approved' status to disburse. Current status: ${loan.status}`,
-        );
-      }
-
-      if (!loan.amount_approved || loan.amount_approved <= 0) {
-        set.status = 422;
-        throw new Error("Loan has no approved amount to disburse");
-      }
-
-      let result;
-      try {
-        result = await disburseLoan(params.id);
-      } catch (err) {
-        // Any remaining throw from disburseLoan is a precondition failure
-        // (e.g. missing bank details) not caught by the checks above.
-        set.status = 422;
-        throw err;
-      }
-
-      await writeAuditLog({
-        actor_id: userId!,
-        action: `loan_disbursement_${result.result}`,
-        entity: "loans",
-        entity_id: params.id,
-        metadata: {
-          paystack_transfer_ref: result.paystack_transfer_ref,
-          recipient_code: result.recipient_code,
-        },
-      });
-
-      if (result.result === "success") {
-        return {
-          success: true,
-          status: "disbursed",
-          paystack_transfer_ref: result.paystack_transfer_ref,
-          disbursed_at: result.disbursed_at,
-          message: "Loan disbursed successfully",
-        };
-      } else if (result.result === "pending_otp") {
-        return {
-          success: true,
-          status: "pending_otp",
-          paystack_transfer_ref: result.paystack_transfer_ref,
-          message: result.message || "Transfer initiated. Awaiting OTP confirmation.",
-        };
-      } else {
-        return {
-          success: false,
-          status: "disbursement_failed",
-          message: result.message || "Disbursement failed",
-        };
-      }
+    async ({ params, userId }) => payoutReply(await payLoan(params.id, userId!)),
+    {
+      beforeHandle: requireConfirm,
+      params: uuidParam,
     },
-    { params: uuidParam },
   )
 
   /**
-   * Finalize an OTP-gated disbursement with the code Paystack sent to the
-   * business phone. The loan must be `approved` with a stored pending
-   * transfer (i.e. a prior disburse returned `pending_otp`).
+   * Confirm a payout with the code Paystack sent to the business phone. A wrong
+   * code changes nothing.
    *
    * @route POST /loans/:id/disburse/finalize
    * @group Loans
    */
   .post(
     "/:id/disburse/finalize",
-    async ({ params, body, userId, set }) => {
-      const [loan] = await sql<
-        { id: string; status: string; paystack_transfer_ref: string | null }[]
-      >`SELECT id, status, paystack_transfer_ref FROM loans WHERE id = ${params.id}`;
-
-      if (!loan) {
-        set.status = 404;
-        throw new Error("Loan not found");
-      }
-
-      if (loan.status !== "approved") {
-        set.status = 409;
-        throw new Error(
-          `Only a loan awaiting disbursement can be finalized. Current status: ${loan.status}`,
-        );
-      }
-
-      if (!loan.paystack_transfer_ref) {
-        set.status = 422;
-        throw new Error("No pending transfer for this loan. Disburse first.");
-      }
-
-      let result;
-      try {
-        result = await finalizeDisbursementOtp(params.id, body.otp);
-      } catch (err) {
-        set.status = 422;
-        throw err;
-      }
-
-      await writeAuditLog({
-        actor_id: userId!,
-        action: "loan_disbursement_otp_finalized",
-        entity: "loans",
-        entity_id: params.id,
-        metadata: { result: result.result },
-      });
-
-      if (result.result === "success") {
-        return {
-          success: true,
-          status: "disbursed",
-          paystack_transfer_ref: result.paystack_transfer_ref,
-          disbursed_at: result.disbursed_at,
-          message: result.message || "Loan disbursed successfully",
-        };
-      } else if (result.result === "pending_otp") {
-        return {
-          success: true,
-          status: "pending_otp",
-          paystack_transfer_ref: result.paystack_transfer_ref,
-          message: result.message || "Transfer still pending.",
-        };
-      } else {
-        return {
-          success: false,
-          status: "disbursement_failed",
-          message: result.message || "Disbursement failed",
-        };
-      }
+    async ({ params, body, userId }) => {
+      const payout = await movingPayout(params.id);
+      return payoutReply(await confirmOtp(payout.id, body.otp, { kind: "user", id: userId! }));
     },
-    {
-      params: uuidParam,
-      body: t.Object({ otp: t.String({ minLength: 1 }) }),
-    },
+    { params: uuidParam, body: t.Object({ otp: t.String({ minLength: 1, maxLength: 20 }) }) },
   )
 
   /**
-   * Resend the OTP for a pending disbursement transfer. Issues a fresh code
-   * to the business phone — previously sent codes stop working.
+   * Send a new code to the business phone. Older codes stop working.
    *
    * @route POST /loans/:id/disburse/otp/resend
    * @group Loans
    */
   .post(
     "/:id/disburse/otp/resend",
-    async ({ params, userId, set }) => {
-      const [loan] = await sql<
-        { id: string; status: string; paystack_transfer_ref: string | null }[]
-      >`SELECT id, status, paystack_transfer_ref FROM loans WHERE id = ${params.id}`;
-
-      if (!loan) {
-        set.status = 404;
-        throw new Error("Loan not found");
-      }
-
-      if (loan.status !== "approved") {
-        set.status = 409;
-        throw new Error(
-          `Only a loan awaiting disbursement has a pending OTP. Current status: ${loan.status}`,
-        );
-      }
-
-      if (!loan.paystack_transfer_ref) {
-        set.status = 422;
-        throw new Error("No pending transfer for this loan. Disburse first.");
-      }
-
-      let result;
-      try {
-        result = await resendDisbursementOtp(params.id);
-      } catch (err) {
-        set.status = 422;
-        throw err;
-      }
-
+    async ({ params, userId }) => {
+      const payout = await movingPayout(params.id);
+      await resendOtp(payout.id);
       await writeAuditLog({
         actor_id: userId!,
         action: "loan_disbursement_otp_resent",
         entity: "loans",
         entity_id: params.id,
       });
-
       return {
         success: true,
         status: "pending_otp",
-        paystack_transfer_ref: result.paystack_transfer_ref,
-        message: result.message || "A fresh OTP has been sent.",
+        paystack_transfer_ref: payout.reference,
+        message: "A fresh OTP has been sent.",
       };
+    },
+    { params: uuidParam },
+  )
+
+  /**
+   * Ask Paystack what happened to a payout that is not confirmed. Never sends.
+   *
+   * @route POST /loans/:id/disburse/check
+   * @group Loans
+   */
+  .post(
+    "/:id/disburse/check",
+    async ({ params, userId }) => {
+      const payout = await movingPayout(params.id);
+      return payoutReply(await checkPayout(payout.id, { kind: "user", id: userId! }));
     },
     { params: uuidParam },
   );

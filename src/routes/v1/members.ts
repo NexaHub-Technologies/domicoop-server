@@ -13,6 +13,33 @@ import { writeAuditLog } from "@/utils/audit";
 import { paginationQS, paginate, uuidParam } from "@/utils/validators";
 import { NotificationService } from "@/services/notificationService";
 import { signedSignatureUrl } from "@/services/memberRegistration";
+import { getSettings, MoneyError } from "@/services/money/core";
+import { CONFIRM_HEADER, CONFIRM_REQUIRED, isConfirmed } from "@/services/money/confirm";
+
+/** What a member gets back about themselves. */
+const OWN_COLUMNS = [
+  "id",
+  "full_name",
+  "email",
+  "phone",
+  "address",
+  "bank_name",
+  "bank_account",
+  "bank_code",
+  "next_of_kin",
+  "role",
+  "status",
+  "member_no",
+  "avatar_url",
+  "created_at",
+];
+
+/** When a new account may be paid to. The first account a member ever adds has no wait. */
+async function bankUsableFrom(before: Row<"profiles">): Promise<string | null> {
+  if (!before.bank_account) return null;
+  const { bank_wait_hours } = await getSettings();
+  return new Date(Date.now() + bank_wait_hours * 3_600_000).toISOString();
+}
 
 export const memberRoutes = new Elysia({ prefix: "/members" })
 
@@ -34,29 +61,90 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   })
 
   // edit-profile.tsx → PATCH /members/me
+  // Changing the bank account needs the password again (x-money-confirm), and
+  // payouts to the new account wait (money_settings.bank_wait_hours).
   .patch(
     "/me",
-    async ({ userId, body, set }) => {
-      const [data] = await sql`
-        UPDATE profiles ${setWithTimestamp(sql, body)}
-         WHERE id = ${userId!}
-        RETURNING *
-      `;
-      if (!data) {
+    async ({ userId, body, headers, set }) => {
+      const [before] = await sql<
+        Row<"profiles">[]
+      >`SELECT * FROM profiles WHERE id = ${userId!}`;
+      if (!before) {
         set.status = 404;
         throw new Error("Profile not found");
       }
-      return data;
+      const bankChanged =
+        (body.bank_account !== undefined && body.bank_account !== before.bank_account) ||
+        (body.bank_code !== undefined && body.bank_code !== before.bank_code);
+      if (bankChanged && !(await isConfirmed(userId!, headers[CONFIRM_HEADER]))) {
+        set.status = 403;
+        return CONFIRM_REQUIRED;
+      }
+
+      const usableFrom = bankChanged ? await bankUsableFrom(before) : null;
+      const data = await sql.begin(async (tx) => {
+        const [row] = await tx<Row<"profiles">[]>`
+          UPDATE profiles ${setWithTimestamp(tx, body)} WHERE id = ${userId!}
+          RETURNING ${sql(OWN_COLUMNS)}
+        `;
+        if (bankChanged) {
+          await tx`UPDATE profiles SET bank_usable_from = ${usableFrom} WHERE id = ${userId!}`;
+          await tx`
+            INSERT INTO bank_account_changes ${tx({
+              member_id: userId!,
+              old_bank_name: before.bank_name,
+              old_bank_account: before.bank_account,
+              old_bank_code: before.bank_code,
+              new_bank_name: row.bank_name,
+              new_bank_account: row.bank_account,
+              new_bank_code: row.bank_code,
+              changed_by: userId!,
+              usable_from: usableFrom ?? new Date().toISOString(),
+            })}
+          `;
+          await writeAuditLog(
+            {
+              actor_id: userId!,
+              action: "change_bank_account",
+              entity: "profiles",
+              entity_id: userId!,
+              metadata: {
+                from: before.bank_account?.slice(-4) ?? null,
+                to: row.bank_account?.slice(-4) ?? null,
+                usable_from: usableFrom,
+              },
+            },
+            tx,
+          );
+        }
+        return row;
+      });
+
+      if (bankChanged) {
+        await NotificationService.getInstance()
+          .notify({
+            userIds: [userId!],
+            type: "security",
+            title: "Bank account changed",
+            body: `Your bank account is now ${data.bank_name ?? ""} ending ${data.bank_account?.slice(-4) ?? ""}. If you did not do this, call the office now.`,
+            data: { event: "bank_account_changed", member_id: userId! },
+            notifyAdmins: true,
+          })
+          .catch((err) =>
+            console.error("[Members] Could not send the bank-change notice:", err),
+          );
+      }
+      return { ...data, bank_usable_from: usableFrom };
     },
     {
       body: t.Partial(
         t.Object({
-          full_name: t.String(),
+          full_name: t.String({ minLength: 2 }),
           phone: t.String(),
           address: t.String(),
           bank_name: t.String(),
-          bank_account: t.String(),
-          bank_code: t.String(),
+          bank_account: t.String({ pattern: "^[0-9]{10}$" }),
+          bank_code: t.String({ pattern: "^[A-Za-z0-9]{2,12}$" }),
           next_of_kin: t.String(),
           avatar_url: t.String(),
         }),
@@ -95,7 +183,9 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
         });
       } catch (err) {
         set.status = 400;
-        throw new Error(err instanceof AuthError ? err.message : "Could not create the member");
+        throw new Error(
+          err instanceof AuthError ? err.message : "Could not create the member",
+        );
       }
       try {
         // New member profiles start as pending
@@ -146,7 +236,9 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
   .get(
     "/:id",
     async ({ params, set }) => {
-      const [data] = await sql<Row<"profiles">[]>`SELECT * FROM profiles WHERE id = ${params.id}`;
+      const [data] = await sql<
+        Row<"profiles">[]
+      >`SELECT * FROM profiles WHERE id = ${params.id}`;
       if (!data) {
         set.status = 404;
         throw new Error("Member not found");
@@ -166,24 +258,42 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
     { params: uuidParam },
   )
 
+  // Suspend or bring back a member. New members are approved with
+  // POST /members/:id/approve, and the database alone gives out numbers.
   .patch(
     "/:id",
     async ({ params, body, userId, set }) => {
-      const [data] = await sql`
-        UPDATE profiles ${setWithTimestamp(sql, body)}
-         WHERE id = ${params.id}
-        RETURNING *
-      `;
+      const data = await sql.begin(async (tx) => {
+        const [before] = await tx<Row<"profiles">[]>`
+          SELECT * FROM profiles WHERE id = ${params.id} FOR UPDATE
+        `;
+        if (!before) return null;
+        if (body.status === "active" && before.status !== "active" && !before.member_no) {
+          throw new MoneyError(
+            409,
+            "not_approved",
+            "This person is not a member yet. Approve the application instead.",
+          );
+        }
+        const [row] = await tx<Row<"profiles">[]>`
+          UPDATE profiles ${setWithTimestamp(tx, body)} WHERE id = ${params.id} RETURNING *
+        `;
+        await writeAuditLog(
+          {
+            actor_id: userId!,
+            action: "update_member",
+            entity: "profiles",
+            entity_id: params.id,
+            metadata: { from: before.status, to: row.status },
+          },
+          tx,
+        );
+        return row;
+      });
       if (!data) {
         set.status = 404;
         throw new Error("Member not found");
       }
-      await writeAuditLog({
-        actor_id: userId!,
-        action: "update_member",
-        entity: "profiles",
-        entity_id: params.id,
-      });
       return data;
     },
     {
@@ -193,7 +303,6 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
       body: t.Partial(
         t.Object({
           status: t.Union([t.Literal("pending"), t.Literal("active"), t.Literal("suspended")]),
-          member_no: t.String(),
         }),
       ),
     },
@@ -210,8 +319,8 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
    * were issued.
    *
    * The number itself is NOT computed here. `generate_member_number()` (a
-   * BEFORE UPDATE trigger installed in the initial schema) derives it from
-   * MAX(existing) + 1 with a collision loop, and only when `member_no IS NULL`.
+   * BEFORE UPDATE trigger) takes the next one from a sequence, and only when
+   * `member_no IS NULL`.
    * This route previously pre-empted that with `COUNT(active) + 1`, which was
    * wrong three ways: suspended members keep their number but leave the count,
    * so numbers got reused; two concurrent approvals computed the same one; and
@@ -224,6 +333,7 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
    * @group Members
    * @returns {Object} 200 - The updated member row, including `member_no`
    * @returns {Error} 404 - Member not found
+   * @returns {Error} 409 - The registration fee is neither paid nor waived
    */
   .post(
     "/:id/approve",
@@ -231,11 +341,37 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
       // `status <> 'active'` is the concurrency gate, not a precondition
       // check: of two simultaneous approvals only one matches a row, so only
       // one audit entry and one notification are written. The loser gets none.
-      const [data] = await sql<Row<"profiles">[]>`
-        UPDATE profiles SET status = 'active', updated_at = now()
-         WHERE id = ${params.id} AND status <> 'active'
-        RETURNING *
-      `;
+      const data = await sql.begin(async (tx) => {
+        const [before] = await tx<
+          (Row<"profiles"> & { registration_fee_waived_at: string | null })[]
+        >`SELECT * FROM profiles WHERE id = ${params.id} AND status <> 'active' FOR UPDATE`;
+        if (!before) return undefined;
+        if (
+          !before.member_no &&
+          !before.registration_fee_paid &&
+          !before.registration_fee_waived_at
+        ) {
+          throw new MoneyError(
+            409,
+            "fee_not_paid",
+            "The registration fee has not been paid. Record the payment, or ask for a waiver.",
+          );
+        }
+        const [row] = await tx<Row<"profiles">[]>`
+          UPDATE profiles SET status = 'active', updated_at = now() WHERE id = ${params.id} RETURNING *
+        `;
+        await writeAuditLog(
+          {
+            actor_id: userId!,
+            action: "approve_member",
+            entity: "profiles",
+            entity_id: params.id,
+            metadata: { member_no: row.member_no },
+          },
+          tx,
+        );
+        return row;
+      });
 
       if (!data) {
         // Either the member is already active — admin clients retry this after
@@ -252,14 +388,6 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
       }
 
       const memberNo = data.member_no;
-
-      await writeAuditLog({
-        actor_id: userId!,
-        action: "approve_member",
-        entity: "profiles",
-        entity_id: params.id,
-        metadata: { member_no: memberNo },
-      });
 
       // Best-effort: the approval is already committed. Throwing here would
       // hand the admin a 500 for work that succeeded, and their retry would be

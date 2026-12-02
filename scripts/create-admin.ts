@@ -39,6 +39,11 @@ async function createAdmin() {
 
   try {
     await provisionAccount(sql, { id: userId, email }, "admin", { full_name: fullName, phone });
+    // Someone has to be able to make the other admins.
+    await sql`
+      UPDATE admin_profiles SET is_super_admin = true
+       WHERE id = ${userId} AND NOT EXISTS (SELECT 1 FROM admin_profiles WHERE is_super_admin)
+    `;
   } catch (error) {
     await deleteUser(userId).catch(() => {});
     console.error("admin_profiles insert failed; login removed:", (error as Error).message);

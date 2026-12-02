@@ -32,9 +32,11 @@ export const reportRoutes = new Elysia({ prefix: "/reports" })
         // Member stats
         sql<{ status: string }[]>`SELECT status FROM profiles`,
 
-        // Transactions summary
+        // Money received in the year. transactions.amount is kobo.
         sql<{ amount: number; type: string; status: string }[]>`
           SELECT amount, type, status FROM transactions
+           WHERE created_at >= make_timestamptz(${year}, 1, 1, 0, 0, 0, 'Africa/Lagos')
+             AND created_at < make_timestamptz(${year + 1}, 1, 1, 0, 0, 0, 'Africa/Lagos')
         `,
 
         // Dividends
@@ -53,13 +55,21 @@ export const reportRoutes = new Elysia({ prefix: "/reports" })
 
       const totalLoanRequests = loans.reduce((s, l) => s + Number(l.amount_requested), 0);
       const totalLoanApproved = loans.reduce((s, l) => s + Number(l.amount_approved ?? 0), 0);
-      const totalLoanOutstanding = loans.reduce((s, l) => s + Number(l.balance), 0);
+      // Only loans that were really paid out are owed.
+      const activeLoans = loans.filter((l) => ["disbursed", "repaying"].includes(l.status));
+      const totalLoanOutstanding = activeLoans.reduce((s, l) => s + Number(l.balance), 0);
 
-      const totalRevenue = transactions
-        .filter(
-          (t) => t.status === "success" && ["contribution", "loan_repayment"].includes(t.type),
-        )
-        .reduce((s, t) => s + Number(t.amount), 0);
+      const naira = (type: string) =>
+        transactions
+          .filter((t) => t.status === "success" && t.type === type)
+          .reduce((s, t) => s + Number(t.amount), 0) / 100;
+      const received = {
+        contributions: naira("contribution"),
+        loan_repayments: naira("loan_repayment"),
+        registration_fees: naira("registration"),
+      };
+      const totalRevenue =
+        received.contributions + received.loan_repayments + received.registration_fees;
 
       const totalDividendsPaid = dividends
         .filter((d) => d.status === "success")
@@ -82,10 +92,12 @@ export const reportRoutes = new Elysia({ prefix: "/reports" })
           total_approved: totalLoanApproved,
           total_outstanding: totalLoanOutstanding,
           count: loans.length,
-          active: loans.filter((l) => ["disbursed", "repaying"].includes(l.status)).length,
+          active: activeLoans.length,
         },
         transactions: {
+          // Naira, for the chosen year.
           total_revenue: totalRevenue,
+          ...received,
           count: transactions.filter((t) => t.status === "success").length,
         },
         dividends: {

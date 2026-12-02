@@ -38,9 +38,11 @@ const PUBLIC_EXACT_PATHS = [
   "/v1/registration/window",
   "/v1/registration/apply",
   "/v1/registration/precheck",
+  "/v1/registration/intent",
   "/registration/window",
   "/registration/apply",
   "/registration/precheck",
+  "/registration/intent",
 ];
 
 export const authenticate = new Elysia({ name: "authenticate" }).derive(

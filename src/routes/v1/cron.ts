@@ -13,6 +13,7 @@
 import Elysia from "elysia";
 import crypto from "crypto";
 import { cleanupOldNotifications } from "@/jobs/cleanupNotifications";
+import { runDailyCheck } from "@/services/money/dailyCheck";
 import { pruneRateLimits } from "@/middleware/rateLimiter";
 
 function authorized(header: string | undefined): boolean {
@@ -26,9 +27,17 @@ function authorized(header: string | undefined): boolean {
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
 
-export const cronRoutes = new Elysia({ prefix: "/cron" }).get(
-  "/cleanup-notifications",
-  async ({ headers, set }) => {
+export const cronRoutes = new Elysia({ prefix: "/cron" })
+  // Compare our money records with Paystack's. See services/money/dailyCheck.ts.
+  .get("/daily-money-check", async ({ headers, set }) => {
+    if (!authorized(headers["authorization"])) {
+      set.status = 401;
+      return { error: "Unauthorized" };
+    }
+    const run = await runDailyCheck();
+    return { ok: run.ok, checks: run.checks };
+  })
+  .get("/cleanup-notifications", async ({ headers, set }) => {
     if (!authorized(headers["authorization"])) {
       set.status = 401;
       return { error: "Unauthorized" };
@@ -41,5 +50,4 @@ export const cronRoutes = new Elysia({ prefix: "/cron" }).get(
 
     if (!notifications.success) set.status = 500;
     return { notifications, rate_limits: rateLimits };
-  },
-);
+  });
