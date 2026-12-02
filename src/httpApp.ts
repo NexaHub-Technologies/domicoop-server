@@ -5,18 +5,23 @@ import { logger } from "@bogeychan/elysia-logger";
 import { v1Routes } from "@/routes/v1";
 
 /**
+ * A browser app on a developer's machine may call a local server, and a hosted
+ * one only where ALLOW_LOCALHOST_ORIGINS=true (the dev deployment). Production
+ * leaves it unset, so a local admin portal pointed at it by mistake is blocked.
+ */
+const localOrigins =
+  !process.env.VERCEL || process.env.ALLOW_LOCALHOST_ORIGINS === "true"
+    ? ["http://localhost:3000", "http://localhost:3001"]
+    : [];
+
+/**
  * The HTTP application, without a listener. src/server.ts serves it (and the
  * notification WebSocket) through Bun.serve(), locally, on Railway, and on Vercel.
  */
 export const app = new Elysia()
   .use(
     cors({
-      origin: [
-        process.env.CLIENT_ADMIN_ORIGIN!,
-        "http://localhost:3000",
-        "http://localhost:3001",
-        /^exp:\/\//,
-      ],
+      origin: [process.env.CLIENT_ADMIN_ORIGIN!, ...localOrigins, /^exp:\/\//],
       credentials: true,
       allowedHeaders: ["Content-Type", "Authorization"],
       methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
