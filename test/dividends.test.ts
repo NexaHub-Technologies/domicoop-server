@@ -125,11 +125,13 @@ describe("C6: dividends", () => {
     expect((await sign(t.secretary)).body.reason).toBe("already_signed");
     expect((await pay(t.payer)).body.reason).toBe("wrong_status");
     expect((await sign(t.president)).body.status).toBe("approved");
+    await settings({ payer_must_not_sign: true });
     expect((await pay(t.secretary)).body.reason).toBe("payer_signed");
+    await settings({ payer_must_not_sign: false });
 
-    const all = await Promise.all([pay(t.payer), pay(t.payer), pay(t.payer)]);
+    const all = await Promise.all([pay(t.secretary), pay(t.president), pay(t.payer)]);
     expect(all.some((r) => r.status === 200)).toBe(true);
-    await pay(t.payer);
+    await pay(t.president);
     expect(fake.transfers.size).toBe(3);
     expect([...fake.transfers.values()].reduce((s, x) => s + x.amount, 0)).toBe(1_000_001);
     expect(

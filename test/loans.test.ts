@@ -120,12 +120,38 @@ describe("C4: one person cannot approve and pay a loan", () => {
     ).toBe(200);
   });
 
-  test("the payer cannot be one of the two who signed", async () => {
+  test("two admins are enough: both sign, and either of them pays once", async () => {
+    for (const officer of [t.secretary, t.president]) {
+      fake.reset();
+      const { id } = await approved();
+      expect((await pay(id, officer)).body.status).toBe("disbursed");
+      expect((await pay(id, t.secretary)).status).toBe(409);
+      expect((await pay(id, t.president)).status).toBe(409);
+      expect(sends()).toBe(1);
+    }
+  });
+
+  test("with two admins, one signature still pays nothing", async () => {
+    const id = await newLoan(await newMember());
+    const res = await call("POST", `/loans/${id}/sign`, {
+      as: t.secretary,
+      confirm: true,
+      body: { action: "approve", amount_approved: 100_000, tenure_months: 6 },
+    });
+    expect(res.status).toBe(200);
+    expect((await pay(id, t.secretary)).status).toBe(409);
+    expect((await pay(id, t.president)).status).toBe(409);
+    expect(sends()).toBe(0);
+  });
+
+  test("with the rule on, the payer cannot be one of the two who signed", async () => {
+    await settings({ payer_must_not_sign: true });
     const { id } = await approved();
     expect((await pay(id, t.secretary)).body.reason).toBe("payer_signed");
     expect((await pay(id, t.president)).body.reason).toBe("payer_signed");
     expect(sends()).toBe(0);
     expect((await pay(id)).body.status).toBe("disbursed");
+    await settings({ payer_must_not_sign: false });
   });
 
   test("one signature is not enough, even if the loan says approved", async () => {
