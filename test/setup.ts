@@ -9,7 +9,7 @@
  * Needs `initdb` and `pg_ctl` on the PATH (any Postgres 15+ install).
  */
 import { mock } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import postgres from "postgres";
@@ -25,16 +25,21 @@ function run(cmd: string[]): void {
 
 function startPostgres(): string {
   const dir = mkdtempSync(join(tmpdir(), "domicoop-test-"));
+  // bun test does not run "exit" handlers, so a helper waits for it to end.
+  const cleanUp = `trap '' INT TERM HUP
+    while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done
+    pg_ctl -D "$0/pg" -m immediate stop
+    rm -rf -- "$0"`;
+  Bun.spawn(["sh", "-c", cleanUp, dir], {
+    detached: true,
+    stdio: ["ignore", "ignore", "ignore"],
+  }).unref();
   const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   const port = probe.port;
   probe.stop(true);
   run(["initdb", "-D", join(dir, "pg"), "-U", "postgres", "-A", "trust", "--no-sync"]);
   const options = `-p ${port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off`;
   run(["pg_ctl", "-D", join(dir, "pg"), "-o", options, "-l", join(dir, "log"), "-w", "start"]);
-  process.on("exit", () => {
-    Bun.spawnSync(["pg_ctl", "-D", join(dir, "pg"), "-m", "immediate", "stop"]);
-    rmSync(dir, { recursive: true, force: true });
-  });
   return `postgres://postgres@127.0.0.1:${port}`;
 }
 
