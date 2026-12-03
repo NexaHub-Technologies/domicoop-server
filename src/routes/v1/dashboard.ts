@@ -1,6 +1,9 @@
 import Elysia from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { sql } from "@/lib/db";
+import { getSettings } from "@/services/money/core";
+import { currentMonth as monthNow } from "@/services/money/intents";
+import { memberBalances } from "@/services/money/ledger";
 
 export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
   .use(authenticate)
@@ -8,8 +11,8 @@ export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
   // (tabs)/index.tsx → GET /dashboard/summary
   // Returns all card data needed to render the home dashboard in a single request
   .get("/summary", async ({ userId }) => {
-    const currentYear = new Date().getFullYear();
-    const currentMonth = `${currentYear}-${String(new Date().getMonth() + 1).padStart(2, "0")}`;
+    const currentMonth = monthNow();
+    const currentYear = Number(currentMonth.slice(0, 4));
 
     const [[profile], contributions, [activeLoan], recentTxns, announcements] =
       await Promise.all([
@@ -58,15 +61,18 @@ export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
     const totalShares = contributions.reduce((s, c) => s + Number(c.shares ?? 0), 0);
     const totalSocial = contributions.reduce((s, c) => s + Number(c.social ?? 0), 0);
     const totalDeposit = contributions.reduce((s, c) => s + Number(c.deposit ?? 0), 0);
+    // Once the ledger is official it also knows about withdrawals.
+    const ledger = (await getSettings()).ledger_reads ? await memberBalances(userId!) : null;
     const paidThisMonth = contributions.some((c) => c.month === currentMonth);
 
     return {
       member: profile ?? null,
       total_contributions: totalContributions,
-      total_savings: totalSavings,
-      total_shares: totalShares,
+      total_savings: ledger ? ledger.savings / 100 : totalSavings,
+      total_shares: ledger ? ledger.shares / 100 : totalShares,
       total_social: totalSocial,
-      total_deposit: totalDeposit,
+      total_deposit: ledger ? ledger.deposit / 100 : totalDeposit,
+      owed_back: ledger ? ledger.owed_back / 100 : 0,
       paid_this_month: paidThisMonth,
       current_month: currentMonth,
       active_loan: activeLoan ?? null,

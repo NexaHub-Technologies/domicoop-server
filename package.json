@@ -7,6 +7,7 @@
     "dev": "bun --env-file=.env --env-file=.env.dev --watch src/server.ts",
     "start": "bun --env-file=.env src/server.ts",
     "lint": "bunx tsc --noEmit",
+    "test": "bun test",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "db:migrate": "bun --env-file=.env --env-file=.env.dev scripts/db-migrate.ts",

@@ -3,6 +3,7 @@ import { isUniqueViolation, sql, type Row } from "@/lib/db";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
 import { authRateLimit } from "@/middleware/rateLimiter";
+import { registrationIntent } from "@/services/money/intents";
 import { writeAuditLog } from "@/utils/audit";
 import { uuidParam } from "@/utils/validators";
 import {
@@ -143,6 +144,45 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
   )
 
   /**
+   * Start paying the registration fee
+   *
+   * Runs the same checks as /precheck, fixes the price, keeps a place in the
+   * intake for an hour, and returns the reference, email and amount to open
+   * Paystack with.
+   *
+   * @route POST /registration/intent
+   */
+  .post(
+    "/intent",
+    async ({ body, set }) => {
+      try {
+        const window = await precheckApplication(body);
+        return await registrationIntent({
+          email: body.email,
+          windowId: window.id,
+          subscription: body.monthly_subscription,
+        });
+      } catch (err) {
+        if (err instanceof RegistrationClosedError) {
+          set.status = 403;
+          return { error: err.message, reason: err.reason };
+        }
+        if (err instanceof RegistrationError) {
+          set.status = err.status;
+          return { error: err.message, reason: err.code };
+        }
+        throw err;
+      }
+    },
+    {
+      body: t.Object({
+        email: t.String({ format: "email" }),
+        monthly_subscription: t.Optional(t.Number({ minimum: 0 })),
+      }),
+    },
+  )
+
+  /**
    * Submit a membership application
    *
    * Takes the completed MEM form plus the Paystack reference for the
@@ -194,13 +234,13 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
         place_of_work: t.Optional(t.String()),
         type_of_business: t.Optional(t.String()),
         bank_name: t.String(),
-        bank_account: t.String({ minLength: 10 }),
+        bank_account: t.String({ pattern: "^[0-9]{10}$" }),
         bank_code: t.String(),
         referred_by: t.Optional(t.String()),
         monthly_subscription: t.Optional(t.Number({ minimum: 0 })),
         avatar_url: t.Optional(t.String()),
         signature: t.Optional(t.String()),
-        payment_reference: t.String({ minLength: 6 }),
+        payment_reference: t.String({ minLength: 6, maxLength: 200 }),
       }),
     },
   )
@@ -311,23 +351,48 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
         return { error: "No fields to update" };
       }
 
-      const [data] = await sql<RegistrationWindowRow[]>`
-        UPDATE registration_windows SET ${sql(patch)}
-         WHERE id = ${params.id}
-        RETURNING *
-      `;
-      if (!data) {
+      const feeChange = patch.registration_fee !== undefined || patch.social_fee !== undefined;
+      const result = await sql.begin(async (tx) => {
+        const [before] = await tx<RegistrationWindowRow[]>`
+          SELECT * FROM registration_windows WHERE id = ${params.id} FOR UPDATE
+        `;
+        if (!before) return "missing" as const;
+        // People may already be paying the fee they were shown.
+        const different =
+          (patch.registration_fee !== undefined &&
+            Number(patch.registration_fee) !== Number(before.registration_fee)) ||
+          (patch.social_fee !== undefined &&
+            Number(patch.social_fee) !== Number(before.social_fee));
+        if (feeChange && different && before.state !== "draft") return "fee_fixed" as const;
+
+        const [row] = await tx<RegistrationWindowRow[]>`
+          UPDATE registration_windows SET ${tx(patch)} WHERE id = ${params.id} RETURNING *
+        `;
+        await writeAuditLog(
+          {
+            actor_id: userId!,
+            action: "update_registration_window",
+            entity: "registration_windows",
+            entity_id: params.id,
+            metadata: patch as Record<string, unknown>,
+          },
+          tx,
+        );
+        return row;
+      });
+      if (result === "missing") {
         set.status = 404;
         return { error: "Registration window not found" };
       }
-
-      await writeAuditLog({
-        actor_id: userId!,
-        action: "update_registration_window",
-        entity: "registration_windows",
-        entity_id: params.id,
-        metadata: patch as Record<string, unknown>,
-      });
+      if (result === "fee_fixed") {
+        set.status = 409;
+        return {
+          error:
+            "The fee cannot change once registration has opened. Close this intake and make a new one.",
+          reason: "fee_fixed",
+        };
+      }
+      const data = result;
 
       return data;
     },

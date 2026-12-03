@@ -9,6 +9,10 @@
     {
       "path": "/v1/cron/cleanup-notifications",
       "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/v1/cron/daily-money-check",
+      "schedule": "0 4 * * *"
     }
   ]
 }

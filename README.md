@@ -22,6 +22,7 @@ A high-performance backend API server built with [Elysia](https://elysiajs.com) 
 - [API Documentation](#api-documentation)
 - [Project Structure](#project-structure)
 - [Deployment](#deployment)
+- [Money](#money)
 - [Security](#security)
 - [Contributing](#contributing)
 
@@ -34,7 +35,8 @@ A high-performance backend API server built with [Elysia](https://elysiajs.com) 
   - Monthly contributions tracking
   - Savings account management
   - Loan applications and repayment scheduling
-  - Dividend distribution via Paystack Transfer
+  - Dividends: a frozen list, signed by two officers, paid by a third person
+- **Money safety**: a double-entry ledger, two-person approval, and a daily check against Paystack
 - **Payment Processing**: Paystack integration for secure payments
 - **Communication**: Expo push notifications, in-app messaging, announcements
 - **Admin Dashboard**: Member approval, contribution verification, loan processing, financial reports
@@ -261,7 +263,7 @@ Once the server is running, visit:
 ### API Endpoints Overview
 
 #### Authentication (`/auth`)
-- `POST /auth/register` - Create new account with email/password
+- `POST /auth/confirm-password` - Confirm the password again before a money action; returns a `confirm_token` for the `x-money-confirm` header
 - `POST /auth/login` - Member login with email/password
 - `POST /auth/refresh` - Refresh access token
 - `POST /auth/logout` - Logout
@@ -293,20 +295,29 @@ bun run scripts/create-admin.ts <email> <password> "<full name>" [phone]
 
 #### Contributions (`/contributions`)
 - `GET /contributions/me` - List member contributions with balance summary & transactions
-- `POST /contributions` - Add new contribution (non-admin submissions are stored as `pending`)
-- `POST /contributions/verify` - Verify a Paystack payment server-side and record the contribution. Body: `{ reference, year, month, member_no?, member_email?, notes? }` — amount and status come from Paystack, never the client. Idempotent per reference (`already_processed: true` on replay).
+- `POST /contributions/verify` - Check one of your own payments with Paystack and record it. Body: `{ reference }`, from `POST /payments/intents`. Safe to call again.
 - `GET /contributions/:id` - Get contribution details
 
 #### Payments (`/payments`)
-- `POST /payments/initiate` - Initiate payment
-- `GET /payments/:ref/status` - Check payment status
-- `GET /payments/me` - Get payment history
+- `POST /payments/intents` - Start a contribution or loan repayment; returns the reference, email and amount for Paystack
+- `POST /payments/verify` - Check one of your own payments and record it
+
+#### Registration (`/registration`)
+- `POST /registration/intent` - Start paying the joining fee (no account needed)
+- `POST /registration/apply` - Send the form with the paid reference
+
+#### Money, admins only (`/money`)
+- `GET /money/summary`, `/cases`, `/payouts`, `/requests`, `/ledger/*`, `/checks`, `/settings`
+- `POST /money/requests` - Ask for a refund, withdrawal, manual payment, reversal, correction and so on
+- `POST /money/requests/:id/approve` - A different officer or super admin approves it
+- `POST /money/stop-payouts` - Stop all money going out
 
 #### Loans (`/loans`)
 - `GET /loans/me` - List member loans
+- `GET /loans/terms` - The interest rate and limits to show members
 - `POST /loans/apply` - Apply for loan
 - `GET /loans/:id` - Get loan details
-- `POST /loans/:id/repayment` - Apply a Paystack payment to the loan. Body: `{ reference }` only — the server verifies the transaction with Paystack and uses the verified amount. Replay-safe (unique `paystack_ref`).
+- `POST /loans/:id/repayment` - Record a repayment started with `POST /payments/intents`. Body: `{ reference }`. Safe to call again.
 
 #### Messages (`/messages`)
 - `GET /messages/me` - Get support tickets
@@ -321,7 +332,7 @@ bun run scripts/create-admin.ts <email> <password> "<full name>" [phone]
 - `GET /announcements` - Get published announcements
 
 #### Webhook
-- `POST /v1/webhooks/paystack` - Paystack webhook handler (HMAC-SHA512 signature required). Handles `charge.success` (confirms pending contributions independently of the app) and `transfer.success/failed/reversed` (loan disbursements). Set `PAYSTACK_WEBHOOK_SECRET` to the Paystack secret key — Paystack signs webhooks with it — and register the URL in the Paystack dashboard.
+- `POST /v1/webhooks/paystack` - Paystack messages (signature required). Each is saved, then acted on: payments, transfers, refunds and disputes. Set `PAYSTACK_WEBHOOK_SECRET` to the Paystack secret key, and register the URL in the Paystack dashboard.
 
 > **Payment verification is server-side.** Clients never send amounts or payment statuses for paid flows; they send only the Paystack `reference`, and this server verifies it with Paystack using the secret key. The Paystack secret key must never ship in a client bundle.
 
@@ -462,6 +473,37 @@ railway up
 After deployment, configure the webhook URL in your Paystack dashboard:
 
 **URL**: `https://api.domicop.com/payments/webhook`
+
+## Money
+
+All money code is in `src/services/money/`. The rules:
+
+- **Paying in.** The app asks for an intent (`POST /v1/payments/intents`, or `/v1/registration/intent`)
+  and opens Paystack with the reference, email and amount it gets back. Only that payment, for that
+  person, amount and purpose, is credited. Anything else is kept as unmatched money with an open case.
+- **Paying out.** Every transfer is a row in `payouts`, saved before Paystack is told. If Paystack gives
+  no clear answer the payout is `unknown`: it is looked up, never sent again.
+- **Two people.** Loans need two officers and a third person to pay. Refunds, withdrawals, cash
+  payments, reversals and corrections are requests that a different admin approves.
+- **The ledger.** Every event is one entry with equal sides, written in the same transaction as the
+  change it records. The database refuses edits and deletions. Mistakes are fixed with a new entry.
+- **Daily check.** `/v1/cron/daily-money-check` compares everything with Paystack, and stops payouts if
+  money left without us.
+- **Stopping payouts.** Any admin can, from the portal. `PAYOUTS_ENABLED=false` does it from the server.
+
+### The server's own database login
+
+Migration 0008 makes a role, `domicoop_app`, that can run the app but cannot change history or drop a
+safety rule. To use it: `ALTER ROLE domicoop_app LOGIN PASSWORD '…'`, then put it in `DATABASE_URL`.
+Migrations keep using the owner through `DATABASE_URL_UNPOOLED`.
+
+To clean up **test** data as the owner, inside a transaction: `SET LOCAL domicoop.maintenance = 'on'`.
+
+### Tests
+
+`bun run test` starts its own Postgres, a pretend Paystack and a pretend Neon Auth (needs `initdb` and
+`pg_ctl`). `TEST_AS_OWNER=1` runs the server as the database owner. `RANDOM_EVENTS=500` shortens the
+10,000-event run.
 
 ## Security
 

@@ -1,5 +1,8 @@
 # Sign-Up UI Implementation Guide
 
+> **Out of date.** `POST /auth/register` is closed, because it made accounts without the joining fee.
+> Use `POST /registration/intent`, open Paystack with what it returns, then `POST /registration/apply`.
+
 This guide walks you through implementing the user registration flow for the DOMICOP platform.
 
 ## Overview
