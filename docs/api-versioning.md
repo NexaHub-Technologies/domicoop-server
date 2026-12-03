@@ -7,10 +7,10 @@ How to manage and upgrade API versions on the DOMICOP server.
 All application routes live under a version prefix. The current setup:
 
 - `src/routes/v1/index.ts` — v1 route aggregator (`/v1`)
-- `src/index.ts` — app assembly, registers versioned routes with a single line
+- `src/httpApp.ts` — app assembly, registers versioned routes with a single line
 
 ```
-src/index.ts
+src/httpApp.ts
   └── .use(v1Routes)          ← single import from @/routes/v1
         ├── /v1/auth/*
         ├── /v1/members/*
@@ -49,7 +49,6 @@ import { loanRoutes } from "@/routes/v1/loans";
 import { dividendRoutes } from "@/routes/v1/dividends";
 import { messageRoutes } from "@/routes/v1/messages";
 import { notificationRoutes } from "@/routes/v1/notifications";
-import { websocketRoutes } from "@/routes/v1/websocket";
 import { announcementRoutes } from "@/routes/v1/announcements";
 import { reportRoutes } from "@/routes/v1/reports";
 
@@ -66,7 +65,6 @@ export const v2Routes = new Elysia({ prefix: "/v2" })
   .use(dividendRoutes)          // unchanged
   .use(messageRoutes)           // unchanged
   .use(notificationRoutes)      // unchanged
-  .use(websocketRoutes)         // unchanged
   .use(announcementRoutes)      // unchanged
   .use(reportRoutes);           // unchanged
 ```
@@ -78,7 +76,7 @@ Example — dashboard response gained new fields. Create `src/routes/v2/dashboar
 ```typescript
 import Elysia from "elysia";
 import { authenticate } from "@/middleware/authenticate";
-import { supabase } from "@/lib/supabase";
+import { sql } from "@/lib/db";
 
 export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
   .use(authenticate)
@@ -87,60 +85,49 @@ export const dashboardRoutes = new Elysia({ prefix: "/dashboard" })
     const currentYear = new Date().getFullYear();
     const currentMonth = `${currentYear}-${String(new Date().getMonth() + 1).padStart(2, "0")}`;
 
-    const [profile, contributions, activeLoan, recentTxns, announcements] =
+    const [[profile], contributions, [activeLoan], recentTxns, announcements] =
       await Promise.all([
-        supabase
-          .from("profiles")
-          .select("full_name, member_no, status, avatar_url")
-          .eq("id", userId)
-          .single(),
-
-        supabase
-          .from("contributions")
-          .select("amount, payment_status, month")
-          .eq("member_id", userId)
-          .eq("year", currentYear)
-          .eq("payment_status", "success"),
-
-        supabase
-          .from("loans")
-          .select("id, amount_approved, balance, monthly_repayment, status, due_date")
-          .eq("member_id", userId)
-          .in("status", ["disbursed", "repaying"])
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle(),
-
-        supabase
-          .from("transactions")
-          .select("id, amount, type, status, created_at, description")
-          .eq("member_id", userId)
-          .eq("status", "success")
-          .order("created_at", { ascending: false })
-          .limit(5),
-
-        supabase
-          .from("announcements")
-          .select("id, title, body, created_at")
-          .eq("published", true)
-          .order("created_at", { ascending: false })
-          .limit(3),
+        sql`SELECT full_name, member_no, status, avatar_url FROM profiles WHERE id = ${userId!}`,
+        sql<{ amount: number; month: string }[]>`
+          SELECT amount, month
+            FROM contributions
+           WHERE member_id = ${userId!} AND year = ${currentYear} AND payment_status = 'success'
+        `,
+        sql`
+          SELECT id, amount_approved, balance, monthly_repayment, status, due_date
+            FROM loans
+           WHERE member_id = ${userId!} AND status IN ('disbursed', 'repaying')
+           ORDER BY created_at DESC
+           LIMIT 1
+        `,
+        sql`
+          SELECT id, amount, type, status, created_at, description
+            FROM transactions
+           WHERE member_id = ${userId!} AND status = 'success'
+           ORDER BY created_at DESC
+           LIMIT 5
+        `,
+        sql`
+          SELECT id, title, body, created_at
+            FROM announcements
+           WHERE published
+           ORDER BY created_at DESC
+           LIMIT 3
+        `,
       ]);
 
-    const totalSavings =
-      contributions.data?.reduce((s, c) => s + Number(c.amount), 0) ?? 0;
-    const paidThisMonth =
-      contributions.data?.some((c) => c.month === currentMonth) ?? false;
+    const totalSavings = contributions.reduce((s, c) => s + Number(c.amount), 0);
+    const paidThisMonth = contributions.some((c) => c.month === currentMonth);
 
     // v2 adds credit_score and loan_eligibility
     return {
-      member: profile.data,
+      member: profile ?? null,
       total_savings: totalSavings,
       paid_this_month: paidThisMonth,
       current_month: currentMonth,
-      active_loan: activeLoan.data,
-      recent_transactions: recentTxns.data,
-      announcements: announcements.data,
+      active_loan: activeLoan ?? null,
+      recent_transactions: recentTxns,
+      announcements,
       credit_score: 720,         // NEW: v2 field
       loan_eligibility: 50000,   // NEW: v2 field
     };
@@ -151,7 +138,12 @@ The original `src/routes/v1/dashboard.ts` stays untouched. v1 clients continue r
 
 ### Step 3: Register v2 in the app
 
-**`src/index.ts`**
+> The notification WebSocket is not an Elysia route. `src/server.ts` upgrades
+> `/v1/ws/notifications` before requests reach the app (see
+> `src/realtime/notificationSocket.ts`). A `/v2` socket path would be added
+> there, not in a route aggregator.
+
+**`src/httpApp.ts`**
 
 ```typescript
 import { Elysia } from "elysia";
@@ -253,7 +245,7 @@ export const v2Routes = new Elysia({ prefix: "/v2" })
   .use(authRoutes)
   .use(memberRoutes)
   // .use(reportRoutes)  ← intentionally removed
-  .use(websocketRoutes);
+  .use(notificationRoutes);
 ```
 
 ### Changing middleware behavior
@@ -300,10 +292,10 @@ No duplication. `POST /v1/auth/login` and `POST /v2/auth/login` share the same c
 
 ## Middleware Inheritance
 
-Global middleware (cors, logger, swagger, error handler) is defined in `src/index.ts` and applies to all versions. Versioned routes inherit it automatically.
+Global middleware (cors, logger, swagger, error handler) is defined in `src/httpApp.ts` and applies to all versions. Versioned routes inherit it automatically.
 
 ```
-src/index.ts
+src/httpApp.ts
   ├── .use(cors)              ← applies to everything
   ├── .use(logger)            ← applies to everything
   ├── .use(swagger)           ← applies to everything
@@ -353,7 +345,7 @@ Before declaring v2 ready:
 - [ ] Create `src/routes/v2/index.ts` aggregator
 - [ ] Version only the routes with breaking changes (copy/paste handlers only when necessary)
 - [ ] Reuse all unchanged routes from v1 (import the same module)
-- [ ] Register `v2Routes` in `src/index.ts`
+- [ ] Register `v2Routes` in `src/httpApp.ts`
 - [ ] Swagger docs show both `/v1` and `/v2` path groups
 - [ ] `GET /` root route lists both `base_paths`
 - [ ] v1 endpoints still return identical responses (no regression)
@@ -367,7 +359,7 @@ Before declaring v2 ready:
 
 ```
 src/
-├── index.ts                     # App assembly — imports v1Routes + v2Routes
+├── httpApp.ts                   # App assembly — imports v1Routes + v2Routes
 ├── routes/
 │   ├── v1/
 │   │   ├── index.ts             # v1 aggregator (prefix: /v1)
@@ -379,7 +371,6 @@ src/
 │   │   ├── dividends.ts         # Shared by v1 and v2
 │   │   ├── messages.ts          # Shared by v1 and v2
 │   │   ├── notifications.ts     # Shared by v1 and v2
-│   │   ├── websocket.ts         # Shared by v1 and v2
 │   │   ├── announcements.ts     # Shared by v1 and v2
 │   │   └── reports.ts           # v1 only (removed from v2)
 │   └── v2/

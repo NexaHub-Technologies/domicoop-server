@@ -1,5 +1,5 @@
 [deploy]
-startCommand = "bun src/index.ts"
+startCommand = "bun src/server.ts"
 restartPolicyType = "ON_FAILURE" # Fix: Changed from "on-failure"
 restartPolicyMaxRetries = 3
 healthcheckPath = "/health"

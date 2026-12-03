@@ -1,5 +1,5 @@
 import Elysia from "elysia";
-import { supabase } from "../lib/supabase";
+import { sql } from "../lib/db";
 
 /**
  * Middleware to require active account status
@@ -14,13 +14,11 @@ export const requireActive = new Elysia({ name: "requireActive" }).derive(
       return { profile: null };
     }
 
-    const { data: profile, error } = await supabase
-      .from("profiles")
-      .select("status, role")
-      .eq("id", userId)
-      .single();
+    const [profile] = await sql<{ status: string; role: string }[]>`
+      SELECT status, role FROM profiles WHERE id = ${userId}
+    `;
 
-    if (error || !profile) {
+    if (!profile) {
       set.status = 404;
       throw new Error("Profile not found");
     }

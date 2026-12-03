@@ -96,7 +96,8 @@ export function buildSchedule(input: {
     );
   }
 
-  const total = round2(principal * (1 + rate / 100));
+  // Whole naira, so the last payment is never an odd number of kobo.
+  const total = Math.round(round2(principal * (1 + rate / 100)));
   const even = round2(Math.floor((total / count) * 100) / 100);
 
   const rows: ScheduleRow[] = [];

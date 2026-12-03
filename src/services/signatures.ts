@@ -1,4 +1,13 @@
-import { supabase } from "@/lib/supabase";
+import { S3Client } from "bun";
+
+/**
+ * Neon Object Storage (S3-compatible, branch-scoped). Credentials come from
+ * `neon env pull`. The NEON_STORAGE_* names take precedence because Vercel
+ * reserves some AWS_* variable names for its own runtime.
+ */
+function storageEnv(name: "ACCESS_KEY_ID" | "SECRET_ACCESS_KEY" | "ENDPOINT_URL_S3" | "REGION") {
+  return process.env[`NEON_STORAGE_${name}`] ?? process.env[`AWS_${name}`];
+}
 
 /**
  * Documents captured from members: signatures, and the generated loan bonds.
@@ -9,6 +18,14 @@ import { supabase } from "@/lib/supabase";
  * read through short-lived signed URLs.
  */
 export const DOCUMENTS_BUCKET = "member-documents";
+
+const documents = new S3Client({
+  accessKeyId: storageEnv("ACCESS_KEY_ID"),
+  secretAccessKey: storageEnv("SECRET_ACCESS_KEY"),
+  endpoint: storageEnv("ENDPOINT_URL_S3"),
+  region: storageEnv("REGION"),
+  bucket: DOCUMENTS_BUCKET,
+});
 
 /** Strip a `data:image/png;base64,` prefix if the client sent one. */
 function decodeBase64Png(base64: string): Buffer | null {
@@ -33,15 +50,13 @@ export async function uploadSignature(path: string, base64: string): Promise<str
   const bytes = decodeBase64Png(base64);
   if (!bytes) return null;
 
-  const { error } = await supabase.storage
-    .from(DOCUMENTS_BUCKET)
-    .upload(path, bytes, { contentType: "image/png", upsert: true });
-
-  if (error) {
-    console.error(`[Documents] Signature upload failed for ${path}:`, error.message);
+  try {
+    await documents.write(path, bytes, { type: "image/png" });
+    return path;
+  } catch (error) {
+    console.error(`[Documents] Signature upload failed for ${path}:`, (error as Error).message);
     return null;
   }
-  return path;
 }
 
 /** Store a generated document (e.g. a loan bond PDF) and return its object path. */
@@ -50,15 +65,13 @@ export async function uploadDocument(
   bytes: Uint8Array,
   contentType: string,
 ): Promise<string | null> {
-  const { error } = await supabase.storage
-    .from(DOCUMENTS_BUCKET)
-    .upload(path, bytes, { contentType, upsert: true });
-
-  if (error) {
-    console.error(`[Documents] Upload failed for ${path}:`, error.message);
+  try {
+    await documents.write(path, bytes, { type: contentType });
+    return path;
+  } catch (error) {
+    console.error(`[Documents] Upload failed for ${path}:`, (error as Error).message);
     return null;
   }
-  return path;
 }
 
 /**
@@ -72,13 +85,23 @@ export async function signedDocumentUrl(
   path: string,
   expiresInSeconds = 300,
 ): Promise<string | null> {
-  const { data, error } = await supabase.storage
-    .from(DOCUMENTS_BUCKET)
-    .createSignedUrl(path, expiresInSeconds);
-
-  if (error) {
-    console.error(`[Documents] Could not sign ${path}:`, error.message);
+  try {
+    // Presigning is local (no request), so a missing object still gets a URL
+    // that 404s when fetched; Supabase checked existence first. Callers only
+    // sign paths they stored, so that difference is moot.
+    return documents.presign(path, { expiresIn: expiresInSeconds, method: "GET" });
+  } catch (error) {
+    console.error(`[Documents] Could not sign ${path}:`, (error as Error).message);
     return null;
   }
-  return data.signedUrl;
+}
+
+/** Read a stored document's bytes. Returns null when absent or unreadable. */
+export async function downloadDocument(path: string): Promise<Uint8Array | null> {
+  try {
+    return await documents.file(path).bytes();
+  } catch (error) {
+    console.error(`[Documents] Could not read ${path}:`, (error as Error).message);
+    return null;
+  }
 }

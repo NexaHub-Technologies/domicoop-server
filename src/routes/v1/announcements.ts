@@ -1,12 +1,22 @@
 import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
-import { supabase } from "@/lib/supabase";
+import { setWithTimestamp, sql } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { uuidParam } from "@/utils/validators";
 import { NotificationService } from "@/services/notificationService";
 
 const notificationService = NotificationService.getInstance();
+
+export interface Announcement {
+  id: string;
+  title: string;
+  body: string;
+  author_id: string | null;
+  published: boolean;
+  created_at: string;
+  updated_at: string;
+}
 
 /** Broadcast a newly published announcement to all active members */
 async function notifyAnnouncementPublished(announcement: {
@@ -29,14 +39,13 @@ export const announcementRoutes = new Elysia({ prefix: "/announcements" })
 
   // welcome.tsx → GET /announcements (public - latest 3 published)
   .get("/", async () => {
-    const { data, error } = await supabase
-      .from("announcements")
-      .select("id, title, body, created_at")
-      .eq("published", true)
-      .order("created_at", { ascending: false })
-      .limit(3);
-    if (error) throw new Error(error.message);
-    return data;
+    return await sql`
+      SELECT id, title, body, created_at
+        FROM announcements
+       WHERE published
+       ORDER BY created_at DESC
+       LIMIT 3
+    `;
   })
 
   // Admin routes
@@ -45,29 +54,22 @@ export const announcementRoutes = new Elysia({ prefix: "/announcements" })
 
   // GET /announcements/all — admin view all
   .get("/all", async () => {
-    const { data, error } = await supabase
-      .from("announcements")
-      .select("id, title, body, author_id, published, created_at, updated_at")
-      .order("created_at", { ascending: false });
-    if (error) throw new Error(error.message);
-    return data;
+    return await sql`
+      SELECT id, title, body, author_id, published, created_at, updated_at
+        FROM announcements
+       ORDER BY created_at DESC
+    `;
   })
 
   // POST /announcements — create new
   .post(
     "/",
     async ({ body, userId }) => {
-      const { data, error } = await supabase
-        .from("announcements")
-        .insert({
-          title: body.title,
-          body: body.body,
-          author_id: userId!,
-          published: body.published ?? false,
-        })
-        .select("id, title, body, author_id, published, created_at, updated_at")
-        .single();
-      if (error) throw new Error(error.message);
+      const [data] = await sql<Announcement[]>`
+        INSERT INTO announcements (title, body, author_id, published)
+        VALUES (${body.title}, ${body.body}, ${userId!}, ${body.published ?? false})
+        RETURNING id, title, body, author_id, published, created_at, updated_at
+      `;
       await writeAuditLog({
         actor_id: userId!,
         action: "create_announcement",
@@ -93,24 +95,21 @@ export const announcementRoutes = new Elysia({ prefix: "/announcements" })
   // PATCH /announcements/:id — update
   .patch(
     "/:id",
-    async ({ params, body, userId }) => {
+    async ({ params, body, userId, set }) => {
       // Pre-read so we only broadcast on the unpublished → published transition
-      const { data: previous } = await supabase
-        .from("announcements")
-        .select("published")
-        .eq("id", params.id)
-        .single();
+      const [previous] = await sql<{ published: boolean }[]>`
+        SELECT published FROM announcements WHERE id = ${params.id}
+      `;
 
-      const { data, error } = await supabase
-        .from("announcements")
-        .update({
-          ...body,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", params.id)
-        .select("id, title, body, author_id, published, created_at, updated_at")
-        .single();
-      if (error) throw new Error(error.message);
+      const [data] = await sql<Announcement[]>`
+        UPDATE announcements ${setWithTimestamp(sql, body)}
+         WHERE id = ${params.id}
+        RETURNING id, title, body, author_id, published, created_at, updated_at
+      `;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Announcement not found");
+      }
       await writeAuditLog({
         actor_id: userId!,
         action: "update_announcement",
@@ -140,8 +139,7 @@ export const announcementRoutes = new Elysia({ prefix: "/announcements" })
   .delete(
     "/:id",
     async ({ params, userId }) => {
-      const { error } = await supabase.from("announcements").delete().eq("id", params.id);
-      if (error) throw new Error(error.message);
+      await sql`DELETE FROM announcements WHERE id = ${params.id}`;
       await writeAuditLog({
         actor_id: userId!,
         action: "delete_announcement",

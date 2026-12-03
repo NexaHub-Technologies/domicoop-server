@@ -46,3 +46,9 @@ CLAUDE.md
 
 # supabase
 supabase/.temp/
+.neon
+.env.dev
+
+# Neon branch env files (neon env pull --file .env.<branch>)
+.env.*
+!.env.example

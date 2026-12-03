@@ -2,17 +2,34 @@ import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
 import { blockSuspended } from "@/middleware/blockSuspended";
-import { supabase } from "@/lib/supabase";
+import { sql, type Row } from "@/lib/db";
 import { writeAuditLog } from "@/utils/audit";
 import { paginate, uuidParam } from "@/utils/validators";
-import { allocateContribution, MIN_CONTRIBUTION } from "@/services/contributionAllocation";
 import { NotificationService } from "@/services/notificationService";
-import {
-  verifyContributionPayment,
-  VerificationResult,
-} from "@/services/contributionVerification";
+import { getSettings, MoneyError } from "@/services/money/core";
+import { memberBalances } from "@/services/money/ledger";
+import { verifyForMember } from "@/services/money/settle";
 
 const notificationService = NotificationService.getInstance();
+
+const CONTRIBUTION_COLUMNS = [
+  "id",
+  "amount",
+  "shares",
+  "social",
+  "savings",
+  "deposit",
+  "year",
+  "month",
+  "transaction_ref",
+  "member_no",
+  "member_email",
+  "payment_method",
+  "payment_status",
+  "notes",
+  "created_at",
+  "updated_at",
+];
 
 export const contributionRoutes = new Elysia({ prefix: "/contributions" })
   .use(authenticate)
@@ -26,34 +43,50 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
       const year = query.year ?? new Date().getFullYear();
       const { from, to } = paginate(Number(query.page) || 1, Number(query.limit) || 20);
 
-      const [allContributions, successfulContributions, transactions] = await Promise.all([
-        supabase
-          .from("contributions")
-          .select(
-            "id, amount, shares, social, savings, deposit, year, month, transaction_ref, member_no, member_email, payment_method, payment_status, notes, created_at, updated_at",
-            { count: "exact" },
-          )
-          .eq("member_id", userId)
-          .order("created_at", { ascending: false })
-          .range(from, to),
-
-        supabase
-          .from("contributions")
-          .select("amount, shares, social, savings, deposit, month, year")
-          .eq("member_id", userId)
-          .eq("payment_status", "success"),
-
-        supabase
-          .from("transactions")
-          .select("id, amount, type, status, channel, description, created_at, paystack_ref", {
-            count: "exact",
-          })
-          .eq("member_id", userId)
-          .order("created_at", { ascending: false })
-          .range(from, to),
+      const limit = to - from + 1;
+      const [
+        allContributions,
+        [{ count: contributionCount }],
+        successData,
+        transactions,
+        [{ count: transactionCount }],
+      ] = await Promise.all([
+        sql`
+          SELECT ${sql(CONTRIBUTION_COLUMNS)}
+            FROM contributions
+           WHERE member_id = ${userId}
+           ORDER BY created_at DESC
+           LIMIT ${limit} OFFSET ${from}
+        `,
+        sql<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM contributions WHERE member_id = ${userId}
+        `,
+        sql<
+          {
+            amount: number;
+            shares: number | null;
+            social: number | null;
+            savings: number | null;
+            deposit: number | null;
+            month: string;
+            year: number;
+          }[]
+        >`
+          SELECT amount, shares, social, savings, deposit, month, year
+            FROM contributions
+           WHERE member_id = ${userId} AND payment_status = 'success'
+        `,
+        sql`
+          SELECT id, amount, type, status, channel, description, created_at, paystack_ref
+            FROM transactions
+           WHERE member_id = ${userId}
+           ORDER BY created_at DESC
+           LIMIT ${limit} OFFSET ${from}
+        `,
+        sql<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM transactions WHERE member_id = ${userId}
+        `,
       ]);
-
-      const successData = successfulContributions.data ?? [];
 
       // Calculate total savings balance from successful contributions only
       const totalBalance = successData.reduce((s, c) => s + Number(c.amount), 0);
@@ -75,18 +108,24 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
         return acc;
       }, {});
 
+      // Once the ledger is official it also knows about withdrawals.
+      const ledger = (await getSettings()).ledger_reads ? await memberBalances(userId) : null;
+
       return {
-        contributions: allContributions.data ?? [],
-        total_count: allContributions.count ?? 0,
-        total_balance: totalBalance,
-        total_shares: totalShares,
+        contributions: allContributions,
+        total_count: contributionCount,
+        total_balance: ledger
+          ? (ledger.shares + ledger.savings + ledger.deposit) / 100 + totalSocial
+          : totalBalance,
+        total_shares: ledger ? ledger.shares / 100 : totalShares,
         total_social: totalSocial,
-        total_savings: totalSavings,
-        total_deposit: totalDeposit,
+        total_savings: ledger ? ledger.savings / 100 : totalSavings,
+        total_deposit: ledger ? ledger.deposit / 100 : totalDeposit,
+        owed_back: ledger ? ledger.owed_back / 100 : 0,
         year_balance: yearBalance,
         monthly_breakdown: monthlyBreakdown,
-        transactions: transactions.data,
-        total_transactions: transactions.count,
+        transactions,
+        total_transactions: transactionCount,
         page: Number(query.page) || 1,
         limit: Number(query.limit) || 20,
       };
@@ -103,162 +142,70 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
     },
   )
 
-  // transactions/add-contribution.tsx → POST /contributions
-  // Allow pending users to create contributions; only suspended members are blocked.
-  // Members cannot self-declare a paid contribution: non-admin submissions are
-  // forced to "pending" — the paid path is POST /contributions/verify, where the
-  // server confirms the payment with Paystack itself.
   .use(blockSuspended)
-  .post(
-    "/",
-    async ({ userId: _userId, role, body }) => {
-      const userId = _userId!;
-      if (role !== "admin" && body.payment_status && body.payment_status !== "pending") {
-        body.payment_status = "pending";
-      }
-      const isSuccess = body.payment_status === "success";
-      // amount is stored in Naira across all payment_status values; the manual
-      // path already receives Naira in body.amount.
-      const storedAmount = body.amount;
-      const allocation = isSuccess ? allocateContribution(body.amount) : null;
 
-      const { data, error } = await supabase
-        .from("contributions")
-        .insert({
-          member_id: userId,
-          amount: storedAmount,
-          shares: allocation?.shares ?? null,
-          social: allocation?.social ?? null,
-          savings: allocation?.savings ?? null,
-          deposit: allocation?.deposit ?? null,
-          year: body.year,
-          month: body.month,
-          transaction_ref: body.transaction_ref ?? null,
-          member_no: body.member_no ?? null,
-          member_email: body.member_email ?? null,
-          payment_method: body.payment_method ?? null,
-          payment_status: body.payment_status ?? "pending",
-          notes: body.notes ?? null,
-        })
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
-
-      if (isSuccess) {
-        await notificationService.notify({
-          userIds: [userId],
-          type: "contribution",
-          title: "Contribution Received",
-          body: `Your contribution of ₦${body.amount.toLocaleString()} for ${body.month} has been recorded.`,
-          data: {
-            event: "contribution_recorded",
-            contribution_id: data.id,
-            amount: body.amount,
-            month: body.month,
-          },
-          action: { label: "View Contributions", url: "/contributions" },
-          notifyAdmins: true,
-        });
-      }
-
-      return data;
-    },
-    {
-      body: t.Object({
-        amount: t.Number({ minimum: MIN_CONTRIBUTION }),
-        year: t.Number(),
-        month: t.String({ pattern: "^[0-9]{4}-[0-9]{2}$" }),
-        transaction_ref: t.Optional(t.String()),
-        member_no: t.Optional(t.String()),
-        member_email: t.Optional(t.String()),
-        payment_method: t.Optional(t.String()),
-        payment_status: t.Optional(
-          t.Union([
-            t.Literal("success"),
-            t.Literal("failed"),
-            t.Literal("abandoned"),
-            t.Literal("pending"),
-          ]),
-        ),
-        notes: t.Optional(t.String()),
-      }),
-    },
-  )
+  // Retired: members could record a contribution with no payment behind it.
+  // Money comes in through POST /payments/intents, or is recorded by two
+  // admins (POST /money/requests, kind manual_payment).
+  .post("/", ({ set }) => {
+    set.status = 410;
+    return {
+      error: "Contributions are recorded when the payment is made.",
+      reason: "use_payment_intent",
+    };
+  })
 
   // transactions/add-contribution.tsx → POST /contributions/verify
-  // Server-side Paystack verification: the client sends only the transaction
-  // reference; amount and status come from Paystack, never from the client.
+  // The reference must come from POST /payments/intents and belong to the
+  // caller. Who, how much and which month were fixed then.
   .post(
     "/verify",
-    async ({ userId: _userId, body, set }) => {
-      const userId = _userId!;
-      const result = await verifyContributionPayment(userId, body);
-
-      switch (result.result) {
-        case VerificationResult.ReferenceNotFound:
-          set.status = 404;
-          return {
-            verified: false,
-            reason: "reference_not_found",
-            message: result.message,
-          };
-        case VerificationResult.PaymentNotSuccessful:
-          return { verified: false, status: result.paystack_status };
-        case VerificationResult.UnsupportedCurrency:
-          set.status = 422;
-          return {
-            verified: false,
-            reason: "unsupported_currency",
-            currency: result.currency,
-          };
-        case VerificationResult.BelowMinimum:
-          set.status = 422;
-          return {
-            verified: false,
-            reason: "below_minimum",
-            minimum: MIN_CONTRIBUTION,
-            amount: result.amount,
-          };
-        case VerificationResult.AlreadyProcessed:
-          return {
-            verified: true,
-            already_processed: true,
-            contribution: result.contribution,
-          };
-        case VerificationResult.Verified:
-          return { verified: true, contribution: result.contribution };
+    async ({ userId, body }) => {
+      try {
+        const paid = await verifyForMember(userId!, body.reference, {
+          purpose: "contribution",
+        });
+        return {
+          verified: paid.credited,
+          ...(paid.already && { already_processed: true }),
+          ...(!paid.credited && { reason: "being_checked" }),
+          contribution: paid.contribution,
+        };
+      } catch (err) {
+        // The app reads a payment that is not finished as { verified: false, status }.
+        if (err instanceof MoneyError && err.reason === "payment_not_successful") {
+          return { verified: false, status: err.details.status };
+        }
+        throw err;
       }
     },
-    {
-      body: t.Object({
-        reference: t.String({ minLength: 1 }),
-        year: t.Number(),
-        month: t.String({ pattern: "^[0-9]{4}-[0-9]{2}$" }),
-        member_no: t.Optional(t.String()),
-        member_email: t.Optional(t.String()),
-        notes: t.Optional(t.String()),
-      }),
-    },
+    { body: t.Object({ reference: t.String({ minLength: 1, maxLength: 200 }) }) },
   )
 
   // transactions/contribution-details-info.tsx → GET /contributions/:id
   .get(
     "/:id",
-    async ({ params, userId: _userId, role }) => {
+    async ({ params, userId: _userId, role, set }) => {
       const userId = _userId!;
-      let q = supabase
-        .from("contributions")
-        .select(
-          "id, amount, shares, social, savings, deposit, year, month, transaction_ref, member_no, member_email, payment_method, payment_status, notes, created_at, updated_at, transactions(paystack_ref, channel, created_at)",
-        )
-        .eq("id", params.id);
-
-      if (role !== "admin") {
-        q = q.eq("member_id", userId);
+      const [data] = await sql`
+        SELECT ${sql(CONTRIBUTION_COLUMNS.map((c) => `c.${c}`))},
+               COALESCE((
+                 SELECT json_agg(json_build_object(
+                          'paystack_ref', t.paystack_ref,
+                          'channel', t.channel,
+                          'created_at', t.created_at
+                        ) ORDER BY t.created_at)
+                   FROM transactions t
+                  WHERE t.contribution_id = c.id
+               ), '[]'::json) AS transactions
+          FROM contributions c
+         WHERE c.id = ${params.id}
+           ${role !== "admin" ? sql`AND c.member_id = ${userId}` : sql``}
+      `;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Contribution not found");
       }
-
-      const { data, error } = await q.single();
-      if (error) throw new Error("Contribution not found");
       return data;
     },
     { params: uuidParam },
@@ -271,16 +218,27 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
     "/",
     async ({ query }) => {
       const { from, to } = paginate(query.page, query.limit);
-      let q = supabase
-        .from("contributions")
-        .select("*, profiles(full_name, member_no)", { count: "exact" })
-        .order("created_at", { ascending: false })
-        .range(from, to);
-      if (query.status) q = q.eq("payment_status", query.status);
-      if (query.member_id) q = q.eq("member_id", query.member_id);
-      if (query.year) q = q.eq("year", query.year);
-      const { data, error, count } = await q;
-      if (error) throw new Error(error.message);
+      // A function, not a shared fragment: each query gets its own copy
+      const where = () => sql`
+        WHERE true
+          ${query.status ? sql`AND c.payment_status = ${query.status}` : sql``}
+          ${query.member_id ? sql`AND c.member_id = ${query.member_id}` : sql``}
+          ${query.year ? sql`AND c.year = ${query.year}` : sql``}
+      `;
+      const [data, [{ count }]] = await Promise.all([
+        sql`
+          SELECT c.*,
+                 (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
+                    FROM profiles p WHERE p.id = c.member_id) AS profiles
+            FROM contributions c
+            ${where()}
+           ORDER BY c.created_at DESC
+           LIMIT ${to - from + 1} OFFSET ${from}
+        `,
+        sql<
+          { count: number }[]
+        >`SELECT count(*)::int AS count FROM contributions c ${where()}`,
+      ]);
       return { data, total: count };
     },
     {
@@ -296,73 +254,59 @@ export const contributionRoutes = new Elysia({ prefix: "/contributions" })
     },
   )
 
+  // Close a payment that never happened. A paid contribution is never edited
+  // here: it is reversed by two people (POST /money/requests).
   .patch(
     "/:id/status",
-    async ({ params, body, userId: _userId }) => {
-      const userId = _userId!;
-      const isSuccess = body.status === "success";
-
-      const { data: current } = await supabase
-        .from("contributions")
-        .select("amount")
-        .eq("id", params.id)
-        .single();
-
-      if (!current) throw new Error("Contribution not found");
-
-      const allocation = isSuccess ? allocateContribution(Number(current.amount)) : null;
-
-      const { data, error } = await supabase
-        .from("contributions")
-        .update({
-          payment_status: body.status,
-          shares: allocation?.shares ?? null,
-          social: allocation?.social ?? null,
-          savings: allocation?.savings ?? null,
-          deposit: allocation?.deposit ?? null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", params.id)
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
-      await writeAuditLog({
-        actor_id: userId,
-        action: `contribution_${body.status}`,
-        entity: "contributions",
-        entity_id: params.id,
+    async ({ params, body, userId, set }) => {
+      const data = await sql.begin(async (tx) => {
+        const [row] = await tx<Row<"contributions">[]>`
+          UPDATE contributions SET payment_status = ${body.status}, updated_at = now()
+           WHERE id = ${params.id} AND payment_status = 'pending'
+          RETURNING *
+        `;
+        if (row) {
+          await writeAuditLog(
+            {
+              actor_id: userId!,
+              action: `contribution_${body.status}`,
+              entity: "contributions",
+              entity_id: params.id,
+            },
+            tx,
+          );
+        }
+        return row;
       });
-
-      // Tell the member the outcome of the status review (skip pending)
-      if (body.status !== "pending") {
-        const amountNaira = Number(data.amount);
-        await notificationService.notify({
-          userIds: [data.member_id],
-          type: "contribution",
-          title: isSuccess ? "Contribution Confirmed" : "Contribution Issue",
-          body: isSuccess
-            ? `Your contribution of ₦${amountNaira.toLocaleString()} for ${data.month} has been confirmed.`
-            : `Your contribution for ${data.month} was marked as ${body.status}. Please contact support if this is unexpected.`,
-          data: {
-            event: `contribution_${body.status}`,
-            contribution_id: params.id,
-            month: data.month,
-          },
-          action: { label: "View Contributions", url: "/contributions" },
-        });
+      if (!data) {
+        const [existing] = await sql<{ payment_status: string }[]>`
+          SELECT payment_status FROM contributions WHERE id = ${params.id}
+        `;
+        set.status = existing ? 409 : 404;
+        return {
+          error: existing
+            ? `A contribution that is '${existing.payment_status}' cannot be changed by hand.`
+            : "Contribution not found",
+          ...(existing && { reason: "not_pending" }),
+        };
       }
 
+      await notificationService.notify({
+        userIds: [data.member_id],
+        type: "contribution",
+        title: "Contribution Issue",
+        body: `Your contribution for ${data.month} was marked as ${body.status}. Please contact support if this is unexpected.`,
+        data: {
+          event: `contribution_${body.status}`,
+          contribution_id: params.id,
+          month: data.month,
+        },
+        action: { label: "View Contributions", url: "/contributions" },
+      });
       return data;
     },
     {
       params: uuidParam,
-      body: t.Object({
-        status: t.Union([
-          t.Literal("success"),
-          t.Literal("failed"),
-          t.Literal("abandoned"),
-          t.Literal("pending"),
-        ]),
-      }),
+      body: t.Object({ status: t.Union([t.Literal("failed"), t.Literal("abandoned")]) }),
     },
   );
