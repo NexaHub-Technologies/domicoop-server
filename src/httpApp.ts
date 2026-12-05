@@ -20,6 +20,13 @@ const localOrigins =
     ? ["http://localhost:3000", "http://localhost:3001"]
     : [];
 
+// Allow a primary hosted admin origin plus explicit aliases such as the dev
+// portal's custom domain. Keep origins comma-separated, not wildcarded.
+const adminOrigins = (process.env.CLIENT_ADMIN_ORIGIN ?? "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 /** The one line of a validation error that says what is wrong. */
 function validationSummary(message: string): string {
   try {
@@ -37,7 +44,7 @@ function validationSummary(message: string): string {
 export const app = new Elysia()
   .use(
     cors({
-      origin: [process.env.CLIENT_ADMIN_ORIGIN!, ...localOrigins, /^exp:\/\//],
+      origin: [...adminOrigins, ...localOrigins, /^exp:\/\//],
       credentials: true,
       allowedHeaders: ["Content-Type", "Authorization", "x-money-confirm"],
       methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],

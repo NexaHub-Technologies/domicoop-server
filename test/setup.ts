@@ -87,7 +87,8 @@ Object.assign(process.env, {
   PAYSTACK_SECRET_KEY: "sk_test_pretend",
   PAYSTACK_WEBHOOK_SECRET: "sk_test_pretend",
   PAYSTACK_TIMEOUT_MS: "400",
-  CLIENT_ADMIN_ORIGIN: "http://localhost:3000",
+  CLIENT_ADMIN_ORIGIN:
+    "http://localhost:3000,https://admin-dev.domicoop.org,https://domicoop-admin-git-dev-nexahubtechs-projects.vercel.app",
   CRON_SECRET: "cron-test",
   LOG_LEVEL: "silent",
 });
