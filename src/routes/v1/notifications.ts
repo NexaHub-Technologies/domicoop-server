@@ -1,7 +1,7 @@
 import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
-import { supabase } from "@/lib/supabase";
+import { sql, type Row } from "@/lib/db";
 import {
   NotificationService,
   fromWireId,
@@ -19,13 +19,10 @@ const notificationTypeSchema = t.Union([
 ]);
 
 async function unreadCount(userId: string): Promise<number> {
-  const { count, error } = await supabase
-    .from("notifications")
-    .select("*", { count: "exact", head: true })
-    .eq("member_id", userId)
-    .eq("read", false);
-  if (error) throw new Error(error.message);
-  return count ?? 0;
+  const [{ count }] = await sql<{ count: number }[]>`
+    SELECT count(*)::int AS count FROM notifications WHERE member_id = ${userId} AND NOT read
+  `;
+  return count;
 }
 
 /**
@@ -47,20 +44,21 @@ export const notificationRoutes = new Elysia({ prefix: "/notifications" })
       const limit = Math.min(100, Math.max(1, query.limit ?? 20));
       const from = (page - 1) * limit;
 
-      const [{ data, error, count }, unread_count] = await Promise.all([
-        supabase
-          .from("notifications")
-          .select("*", { count: "exact" })
-          .eq("member_id", userId!)
-          .order("created_at", { ascending: false })
-          .range(from, from + limit - 1),
+      const [data, [{ total }], unread_count] = await Promise.all([
+        sql<Row<"notifications">[]>`
+          SELECT * FROM notifications
+           WHERE member_id = ${userId!}
+           ORDER BY created_at DESC
+           LIMIT ${limit} OFFSET ${from}
+        `,
+        sql<{ total: number }[]>`
+          SELECT count(*)::int AS total FROM notifications WHERE member_id = ${userId!}
+        `,
         unreadCount(userId!),
       ]);
-      if (error) throw new Error(error.message);
 
-      const total = count ?? 0;
       return {
-        notifications: (data ?? []).map(serializeNotification),
+        notifications: data.map(serializeNotification),
         meta: {
           page,
           limit,
@@ -75,19 +73,13 @@ export const notificationRoutes = new Elysia({ prefix: "/notifications" })
 
   // 3. POST /notifications/me/read-all — mark everything read
   .post("/me/read-all", async ({ userId }) => {
-    const { error } = await supabase
-      .from("notifications")
-      .update({ read: true })
-      .eq("member_id", userId!)
-      .eq("read", false);
-    if (error) throw new Error(error.message);
+    await sql`UPDATE notifications SET read = true WHERE member_id = ${userId!} AND NOT read`;
     return { unread_count: 0 };
   })
 
   // 4. DELETE /notifications/me — clear the inbox
   .delete("/me", async ({ userId }) => {
-    const { error } = await supabase.from("notifications").delete().eq("member_id", userId!);
-    if (error) throw new Error(error.message);
+    await sql`DELETE FROM notifications WHERE member_id = ${userId!}`;
     return new Response(null, { status: 204 });
   })
 
@@ -99,14 +91,11 @@ export const notificationRoutes = new Elysia({ prefix: "/notifications" })
       return { error: "Notification not found" };
     }
 
-    const { data, error } = await supabase
-      .from("notifications")
-      .update({ read: true })
-      .eq("id", id)
-      .eq("member_id", userId!)
-      .select()
-      .maybeSingle();
-    if (error) throw new Error(error.message);
+    const [data] = await sql<Row<"notifications">[]>`
+      UPDATE notifications SET read = true
+       WHERE id = ${id} AND member_id = ${userId!}
+      RETURNING *
+    `;
 
     if (!data) {
       set.status = 404;
@@ -123,25 +112,20 @@ export const notificationRoutes = new Elysia({ prefix: "/notifications" })
   .post(
     "/devices",
     async ({ userId, body, set }) => {
-      const { data: existing } = await supabase
-        .from("notification_devices")
-        .select("id")
-        .eq("token", body.token)
-        .maybeSingle();
+      // xmax is 0 only on a freshly inserted row, so this tells a new device
+      // (201) from a re-registered one (200) in the same statement.
+      const [{ inserted }] = await sql<{ inserted: boolean }[]>`
+        INSERT INTO notification_devices (member_id, token, platform, device_name, updated_at)
+        VALUES (${userId!}, ${body.token}, ${body.platform}, ${body.device_name ?? null}, now())
+        ON CONFLICT (token) DO UPDATE
+          SET member_id = EXCLUDED.member_id,
+              platform = EXCLUDED.platform,
+              device_name = EXCLUDED.device_name,
+              updated_at = EXCLUDED.updated_at
+        RETURNING (xmax = 0) AS inserted
+      `;
 
-      const { error } = await supabase.from("notification_devices").upsert(
-        {
-          member_id: userId!,
-          token: body.token,
-          platform: body.platform,
-          device_name: body.device_name ?? null,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "token" },
-      );
-      if (error) throw new Error(error.message);
-
-      set.status = existing ? 200 : 201;
+      set.status = inserted ? 201 : 200;
       return { success: true };
     },
     {
@@ -157,11 +141,7 @@ export const notificationRoutes = new Elysia({ prefix: "/notifications" })
   .post(
     "/devices/unregister",
     async ({ body }) => {
-      const { error } = await supabase
-        .from("notification_devices")
-        .delete()
-        .eq("token", body.token);
-      if (error) throw new Error(error.message);
+      await sql`DELETE FROM notification_devices WHERE token = ${body.token}`;
       return new Response(null, { status: 204 });
     },
     { body: t.Object({ token: t.String({ minLength: 1 }) }) },
@@ -180,19 +160,24 @@ export const notificationRoutes = new Elysia({ prefix: "/notifications" })
       const current = await notificationService.getPreferences(userId!);
       const categories = { ...current.categories, ...body.categories };
 
-      const { error } = await supabase.from("notification_preferences").upsert(
-        {
-          member_id: userId!,
-          push_enabled: body.push_enabled ?? current.push_enabled,
-          loan_enabled: categories.loan,
-          contribution_enabled: categories.contribution,
-          dividend_enabled: categories.dividend,
-          meeting_enabled: categories.meeting,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "member_id" },
-      );
-      if (error) throw new Error(error.message);
+      const row = {
+        member_id: userId!,
+        push_enabled: body.push_enabled ?? current.push_enabled,
+        loan_enabled: categories.loan,
+        contribution_enabled: categories.contribution,
+        dividend_enabled: categories.dividend,
+        meeting_enabled: categories.meeting,
+      };
+      await sql`
+        INSERT INTO notification_preferences ${sql(row)}
+        ON CONFLICT (member_id) DO UPDATE
+          SET push_enabled = EXCLUDED.push_enabled,
+              loan_enabled = EXCLUDED.loan_enabled,
+              contribution_enabled = EXCLUDED.contribution_enabled,
+              dividend_enabled = EXCLUDED.dividend_enabled,
+              meeting_enabled = EXCLUDED.meeting_enabled,
+              updated_at = now()
+      `;
 
       return notificationService.getPreferences(userId!);
     },
@@ -270,14 +255,14 @@ export const notificationRoutes = new Elysia({ prefix: "/notifications" })
     async ({ body }) => {
       // Fetch target members (no push-token filter — tokenless users still
       // get the inbox row and WebSocket frame)
-      let query = supabase.from("profiles").select("id").eq("status", "active");
-
-      if (body.member_ids?.length) {
-        query = query.in("id", body.member_ids);
-      }
-
-      const { data: members } = await query;
-      const userIds = (members || []).map((m) => m.id);
+      // Compared as text so a malformed id matches nothing instead of
+      // failing the cast
+      const members = await sql<{ id: string }[]>`
+        SELECT id FROM profiles
+         WHERE status = 'active'
+           ${body.member_ids?.length ? sql`AND id::text = ANY(${body.member_ids}::text[])` : sql``}
+      `;
+      const userIds = members.map((m) => m.id);
 
       const { delivered } = await notificationService.notify({
         userIds,

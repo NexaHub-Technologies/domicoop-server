@@ -1,9 +1,9 @@
 import Elysia, { t } from "elysia";
-import { supabase } from "@/lib/supabase";
-import type { Database } from "@/types/database";
+import { isUniqueViolation, sql, type Row } from "@/lib/db";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
 import { authRateLimit } from "@/middleware/rateLimiter";
+import { registrationIntent } from "@/services/money/intents";
 import { writeAuditLog } from "@/utils/audit";
 import { uuidParam } from "@/utils/validators";
 import {
@@ -144,6 +144,45 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
   )
 
   /**
+   * Start paying the registration fee
+   *
+   * Runs the same checks as /precheck, fixes the price, keeps a place in the
+   * intake for an hour, and returns the reference, email and amount to open
+   * Paystack with.
+   *
+   * @route POST /registration/intent
+   */
+  .post(
+    "/intent",
+    async ({ body, set }) => {
+      try {
+        const window = await precheckApplication(body);
+        return await registrationIntent({
+          email: body.email,
+          windowId: window.id,
+          subscription: body.monthly_subscription,
+        });
+      } catch (err) {
+        if (err instanceof RegistrationClosedError) {
+          set.status = 403;
+          return { error: err.message, reason: err.reason };
+        }
+        if (err instanceof RegistrationError) {
+          set.status = err.status;
+          return { error: err.message, reason: err.code };
+        }
+        throw err;
+      }
+    },
+    {
+      body: t.Object({
+        email: t.String({ format: "email" }),
+        monthly_subscription: t.Optional(t.Number({ minimum: 0 })),
+      }),
+    },
+  )
+
+  /**
    * Submit a membership application
    *
    * Takes the completed MEM form plus the Paystack reference for the
@@ -195,13 +234,13 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
         place_of_work: t.Optional(t.String()),
         type_of_business: t.Optional(t.String()),
         bank_name: t.String(),
-        bank_account: t.String({ minLength: 10 }),
+        bank_account: t.String({ pattern: "^[0-9]{10}$" }),
         bank_code: t.String(),
         referred_by: t.Optional(t.String()),
         monthly_subscription: t.Optional(t.Number({ minimum: 0 })),
         avatar_url: t.Optional(t.String()),
         signature: t.Optional(t.String()),
-        payment_reference: t.String({ minLength: 6 }),
+        payment_reference: t.String({ minLength: 6, maxLength: 200 }),
       }),
     },
   )
@@ -214,12 +253,7 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
 
   /** @route GET /registration/windows — every intake, newest first */
   .get("/windows", async () => {
-    const { data, error } = await supabase
-      .from("registration_windows")
-      .select("*")
-      .order("opens_at", { ascending: false });
-    if (error) throw new Error(error.message);
-    return data;
+    return await sql`SELECT * FROM registration_windows ORDER BY opens_at DESC`;
   })
 
   /**
@@ -235,32 +269,32 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
   .post(
     "/windows",
     async ({ body, userId, set }) => {
-      const { data, error } = await supabase
-        .from("registration_windows")
-        .insert({
-          name: body.name,
-          opens_at: body.opens_at,
-          closes_at: body.closes_at,
-          capacity: body.capacity ?? null,
-          registration_fee: body.registration_fee ?? 20000,
-          social_fee: body.social_fee ?? 1000,
-          min_monthly_subscription: body.min_monthly_subscription ?? 5000,
-          max_monthly_subscription: body.max_monthly_subscription ?? 50000,
-          created_by: userId!,
-        })
-        .select("*")
-        .single();
-
-      if (error) {
-        // 23505 on the partial unique index: another intake is still live.
-        if (error.code === "23505") {
+      let data: RegistrationWindowRow;
+      try {
+        [data] = await sql<RegistrationWindowRow[]>`
+          INSERT INTO registration_windows ${sql({
+            name: body.name,
+            opens_at: body.opens_at,
+            closes_at: body.closes_at,
+            capacity: body.capacity ?? null,
+            registration_fee: body.registration_fee ?? 20000,
+            social_fee: body.social_fee ?? 1000,
+            min_monthly_subscription: body.min_monthly_subscription ?? 5000,
+            max_monthly_subscription: body.max_monthly_subscription ?? 50000,
+            created_by: userId!,
+          })}
+          RETURNING *
+        `;
+      } catch (error) {
+        // The partial unique index: another intake is still live.
+        if (isUniqueViolation(error, "idx_registration_windows_single_live")) {
           set.status = 409;
           return {
             error:
               "Another registration window is still open or in draft. Close it before creating a new one.",
           };
         }
-        throw new Error(error.message);
+        throw error;
       }
 
       await writeAuditLog({
@@ -300,7 +334,7 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
       // Built field by field rather than by filtering Object.entries: `capacity`
       // is legitimately nullable, so "omitted" and "explicitly cleared" are
       // different intents and a generic truthiness filter would conflate them.
-      const patch: Database["public"]["Tables"]["registration_windows"]["Update"] = {};
+      const patch: Partial<Row<"registration_windows">> = {};
       if (body.name !== undefined) patch.name = body.name;
       if (body.opens_at !== undefined) patch.opens_at = body.opens_at;
       if (body.closes_at !== undefined) patch.closes_at = body.closes_at;
@@ -317,22 +351,48 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
         return { error: "No fields to update" };
       }
 
-      const { data, error } = await supabase
-        .from("registration_windows")
-        .update(patch)
-        .eq("id", params.id)
-        .select("*")
-        .single();
+      const feeChange = patch.registration_fee !== undefined || patch.social_fee !== undefined;
+      const result = await sql.begin(async (tx) => {
+        const [before] = await tx<RegistrationWindowRow[]>`
+          SELECT * FROM registration_windows WHERE id = ${params.id} FOR UPDATE
+        `;
+        if (!before) return "missing" as const;
+        // People may already be paying the fee they were shown.
+        const different =
+          (patch.registration_fee !== undefined &&
+            Number(patch.registration_fee) !== Number(before.registration_fee)) ||
+          (patch.social_fee !== undefined &&
+            Number(patch.social_fee) !== Number(before.social_fee));
+        if (feeChange && different && before.state !== "draft") return "fee_fixed" as const;
 
-      if (error) throw new Error(error.message);
-
-      await writeAuditLog({
-        actor_id: userId!,
-        action: "update_registration_window",
-        entity: "registration_windows",
-        entity_id: params.id,
-        metadata: patch as Record<string, unknown>,
+        const [row] = await tx<RegistrationWindowRow[]>`
+          UPDATE registration_windows SET ${tx(patch)} WHERE id = ${params.id} RETURNING *
+        `;
+        await writeAuditLog(
+          {
+            actor_id: userId!,
+            action: "update_registration_window",
+            entity: "registration_windows",
+            entity_id: params.id,
+            metadata: patch as Record<string, unknown>,
+          },
+          tx,
+        );
+        return row;
       });
+      if (result === "missing") {
+        set.status = 404;
+        return { error: "Registration window not found" };
+      }
+      if (result === "fee_fixed") {
+        set.status = 409;
+        return {
+          error:
+            "The fee cannot change once registration has opened. Close this intake and make a new one.",
+          reason: "fee_fixed",
+        };
+      }
+      const data = result;
 
       return data;
     },
@@ -363,15 +423,11 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
   .post(
     "/windows/:id/open",
     async ({ params, userId, set }) => {
-      const { data, error } = await supabase
-        .from("registration_windows")
-        .update({ state: "open" })
-        .eq("id", params.id)
-        .neq("state", "closed")
-        .select("*")
-        .maybeSingle();
-
-      if (error) throw new Error(error.message);
+      const [data] = await sql<RegistrationWindowRow[]>`
+        UPDATE registration_windows SET state = 'open'
+         WHERE id = ${params.id} AND state <> 'closed'
+        RETURNING *
+      `;
       if (!data) {
         set.status = 409;
         return {
@@ -403,15 +459,16 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
    */
   .post(
     "/windows/:id/close",
-    async ({ params, userId }) => {
-      const { data, error } = await supabase
-        .from("registration_windows")
-        .update({ state: "closed" })
-        .eq("id", params.id)
-        .select("*")
-        .single();
-
-      if (error) throw new Error(error.message);
+    async ({ params, userId, set }) => {
+      const [data] = await sql<RegistrationWindowRow[]>`
+        UPDATE registration_windows SET state = 'closed'
+         WHERE id = ${params.id}
+        RETURNING *
+      `;
+      if (!data) {
+        set.status = 404;
+        return { error: "Registration window not found" };
+      }
 
       await writeAuditLog({
         actor_id: userId!,
@@ -438,20 +495,18 @@ export const registrationRoutes = new Elysia({ prefix: "/registration" })
   .get(
     "/windows/:id/applications",
     async ({ params }) => {
-      const { data, error } = await supabase
-        .from("profiles")
-        // One literal, not a concatenation: the PostgREST types are inferred
-        // from the string's literal type, which `+` erases.
-        .select(
-          "id, full_name, email, phone, whatsapp_number, sex, date_of_birth, marital_status, address, id_card_number, next_of_kin, place_of_work, type_of_business, referred_by, bank_name, bank_account, monthly_subscription, signature_url, member_no, status, registration_fee_paid, registration_paid_at, registration_ref, created_at",
-        )
-        .eq("registration_window_id", params.id)
-        .order("created_at", { ascending: false });
-
-      if (error) throw new Error(error.message);
+      const data = await sql<Row<"profiles">[]>`
+        SELECT id, full_name, email, phone, whatsapp_number, sex, date_of_birth, marital_status,
+               address, id_card_number, next_of_kin, place_of_work, type_of_business, referred_by,
+               bank_name, bank_account, monthly_subscription, signature_url, member_no, status,
+               registration_fee_paid, registration_paid_at, registration_ref, created_at
+          FROM profiles
+         WHERE registration_window_id = ${params.id}
+         ORDER BY created_at DESC
+      `;
 
       return Promise.all(
-        (data ?? []).map(async (row) => ({
+        data.map(async (row) => ({
           ...row,
           signature_url: row.signature_url
             ? await signedSignatureUrl(row.signature_url)

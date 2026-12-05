@@ -1,0 +1,13 @@
+# Keep secrets and local-only files out of `vercel deploy` uploads.
+# (Git-based deploys only see what is committed.)
+.env
+.env.*
+node_modules
+supabase/.temp
+supabase/.branches
+mobile-examples
+docs
+mds
+scripts
+.claude
+.agents

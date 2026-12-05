@@ -1,8 +1,9 @@
 import Elysia from "elysia";
-import { supabase } from "../lib/supabase";
+import { ACCOUNT_CLOSED } from "../lib/auth";
+import { sql } from "../lib/db";
 
 /**
- * Blocks suspended members only — unlike requireActive, pending members
+ * Blocks suspended and closed members only — unlike requireActive, pending members
  * are allowed through. Must be used AFTER authenticate middleware.
  */
 export const blockSuspended = new Elysia({ name: "blockSuspended" }).derive(
@@ -12,13 +13,11 @@ export const blockSuspended = new Elysia({ name: "blockSuspended" }).derive(
       return {};
     }
 
-    const { data: profile, error } = await supabase
-      .from("profiles")
-      .select("status")
-      .eq("id", userId)
-      .single();
+    const [profile] = await sql<{ status: string }[]>`
+      SELECT status FROM profiles WHERE id = ${userId}
+    `;
 
-    if (error || !profile) {
+    if (!profile) {
       set.status = 404;
       throw new Error("Profile not found");
     }
@@ -26,6 +25,11 @@ export const blockSuspended = new Elysia({ name: "blockSuspended" }).derive(
     if (profile.status === "suspended") {
       set.status = 403;
       throw new Error("Account suspended. Please contact support for assistance.");
+    }
+
+    if (profile.status === "closed") {
+      set.status = 403;
+      throw new Error(ACCOUNT_CLOSED.error);
     }
 
     return {};

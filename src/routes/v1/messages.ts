@@ -1,39 +1,53 @@
 import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
-import { supabase } from "@/lib/supabase";
+import { sql, type Row } from "@/lib/db";
 import { uuidParam } from "@/utils/validators";
 import { NotificationService } from "@/services/notificationService";
 
 const notificationService = NotificationService.getInstance();
+
+/** A thread's replies as a JSON array, oldest first (the PostgREST embed it replaces). */
+const replies = () => sql`
+  COALESCE((
+    SELECT json_agg(
+             json_build_object('id', r.id, 'body', r.body, 'sender_id', r.sender_id, 'created_at', r.created_at)
+             ORDER BY r.created_at
+           )
+      FROM message_replies r
+     WHERE r.message_id = m.id
+  ), '[]'::json) AS message_replies
+`;
 
 export const messageRoutes = new Elysia({ prefix: "/messages" })
   .use(authenticate)
 
   // support/index.tsx → GET /messages/me
   .get("/me", async ({ userId }) => {
-    const { data, error } = await supabase
-      .from("messages")
-      .select("*, message_replies(id, body, sender_id, created_at)")
-      .eq("member_id", userId!)
-      .order("updated_at", { ascending: false });
-    if (error) throw new Error(error.message);
-    return data;
+    return await sql`
+      SELECT m.*, ${replies()}
+        FROM messages m
+       WHERE m.member_id = ${userId!}
+       ORDER BY m.updated_at DESC
+    `;
   })
 
   // support/index.tsx → POST /messages (new ticket)
   .post(
     "/",
     async ({ userId, body }) => {
-      const { data, error } = await supabase
-        .from("messages")
-        .insert({ member_id: userId!, subject: body.subject, status: "open" })
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
-      await supabase
-        .from("message_replies")
-        .insert({ message_id: data.id, sender_id: userId!, body: body.body });
+      const data = await sql.begin(async (tx) => {
+        const [message] = await tx<Row<"messages">[]>`
+          INSERT INTO messages (member_id, subject, status)
+          VALUES (${userId!}, ${body.subject}, 'open')
+          RETURNING *
+        `;
+        await tx`
+          INSERT INTO message_replies (message_id, sender_id, body)
+          VALUES (${message.id}, ${userId!}, ${body.body})
+        `;
+        return message;
+      });
 
       // Let admins know a new support ticket arrived (admin-only channels)
       await notificationService.notify({
@@ -60,35 +74,27 @@ export const messageRoutes = new Elysia({ prefix: "/messages" })
     "/:id/reply",
     async ({ params, userId, body, role }) => {
       if (role !== "admin") {
-        const { data: thread } = await supabase
-          .from("messages")
-          .select("member_id")
-          .eq("id", params.id)
-          .single();
+        const [thread] = await sql`SELECT member_id FROM messages WHERE id = ${params.id}`;
         if (thread?.member_id !== userId)
           throw new Error("Not authorised to reply to this thread");
       }
-      const { data, error } = await supabase
-        .from("message_replies")
-        .insert({ message_id: params.id, sender_id: userId!, body: body.body })
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
-
-      await supabase
-        .from("messages")
-        .update({
-          updated_at: new Date().toISOString(),
-          status: role === "admin" ? "in_progress" : "open",
-        })
-        .eq("id", params.id);
+      const { data, thread } = await sql.begin(async (tx) => {
+        const [reply] = await tx<Row<"message_replies">[]>`
+          INSERT INTO message_replies (message_id, sender_id, body)
+          VALUES (${params.id}, ${userId!}, ${body.body})
+          RETURNING *
+        `;
+        const [message] = await tx<{ member_id: string }[]>`
+          UPDATE messages
+             SET updated_at = now(),
+                 status = ${role === "admin" ? "in_progress" : "open"}
+           WHERE id = ${params.id}
+          RETURNING member_id
+        `;
+        return { data: reply, thread: message };
+      });
 
       // Notify the other party
-      const { data: thread } = await supabase
-        .from("messages")
-        .select("member_id")
-        .eq("id", params.id)
-        .single();
       if (thread && role === "admin") {
         await notificationService.notify({
           userIds: [thread.member_id],
@@ -123,30 +129,31 @@ export const messageRoutes = new Elysia({ prefix: "/messages" })
   .get(
     "/",
     async ({ query }) => {
-      let q = supabase
-        .from("messages")
-        .select(
-          "*, profiles(full_name, member_no), message_replies(id, body, sender_id, created_at)",
-        )
-        .order("updated_at", { ascending: false });
-      if (query.status) q = q.eq("status", query.status);
-      const { data, error } = await q;
-      if (error) throw new Error(error.message);
-      return data;
+      return await sql`
+        SELECT m.*,
+               (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
+                  FROM profiles p WHERE p.id = m.member_id) AS profiles,
+               ${replies()}
+          FROM messages m
+         ${query.status ? sql`WHERE m.status = ${query.status}` : sql``}
+         ORDER BY m.updated_at DESC
+      `;
     },
     { query: t.Partial(t.Object({ status: t.String() })) },
   )
 
   .patch(
     "/:id/status",
-    async ({ params, body }) => {
-      const { data, error } = await supabase
-        .from("messages")
-        .update({ status: body.status, updated_at: new Date().toISOString() })
-        .eq("id", params.id)
-        .select()
-        .single();
-      if (error) throw new Error(error.message);
+    async ({ params, body, set }) => {
+      const [data] = await sql`
+        UPDATE messages SET status = ${body.status}, updated_at = now()
+         WHERE id = ${params.id}
+        RETURNING *
+      `;
+      if (!data) {
+        set.status = 404;
+        throw new Error("Message not found");
+      }
       return data;
     },
     {

@@ -12,12 +12,12 @@
  * (`loanConfig`) and domicoop-admin `lib/types/loans.ts` — change all three
  * together, and see docs/loan-terms.md.
  */
-export const MIN_TENURE_MONTHS = 1;
+/** Two, because the first month is grace: one month would leave nothing to pay. */
+export const MIN_TENURE_MONTHS = 2;
 export const MAX_TENURE_MONTHS = 12;
 
-// The default interest rate is deliberately NOT here. The server falls back to
-// 5% while the app's loanConfig advertises 10%, and reconciling those two is a
-// pricing decision, not a bounds one.
+// The interest rate and the loan limits are in money_settings, so the
+// cooperative can change them without new code.
 
 export function isTenureInRange(months: number): boolean {
   return (

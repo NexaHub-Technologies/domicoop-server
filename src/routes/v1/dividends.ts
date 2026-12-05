@@ -1,113 +1,133 @@
 import Elysia, { t } from "elysia";
 import { authenticate } from "@/middleware/authenticate";
 import { requireAdmin } from "@/middleware/requireAdmin";
-import { supabase } from "@/lib/supabase";
-import { writeAuditLog } from "@/utils/audit";
-import { distributeDividends } from "@/services/dividendDistribution";
+import { requireOfficer } from "@/middleware/requireOfficer";
+import { sql } from "@/lib/db";
+import { uuidParam } from "@/utils/validators";
+import { requireConfirm } from "@/services/money/confirm";
+import {
+  cancelRun,
+  createRun,
+  payRun,
+  previewDividends,
+  signRun,
+} from "@/services/money/dividends";
+import { acct, balanceOf } from "@/services/money/ledger";
+import { getSettings } from "@/services/money/core";
+
+/**
+ * Dividends: preview → freeze a list → secretary and president sign → a third
+ * person pays. See services/money/dividends.ts.
+ */
+const runBody = t.Object({
+  year: t.Integer({ minimum: 2020, maximum: 2100 }),
+  total_amount: t.Number({ minimum: 1 }),
+});
 
 export const dividendRoutes = new Elysia({ prefix: "/dividends" })
   .use(authenticate)
   .use(requireAdmin)
 
-  // GET /dividends — list all dividends
+  // GET /dividends — dividends of one year
   .get(
     "/",
     async ({ query }) => {
       const year = query.year ?? new Date().getFullYear();
-      const { data, error } = await supabase
-        .from("dividends")
-        .select("*, profiles(full_name, member_no)")
-        .eq("year", year)
-        .order("created_at", { ascending: false });
-      if (error) throw new Error(error.message);
+      const data = await sql`
+        SELECT d.*,
+               (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
+                  FROM profiles p WHERE p.id = d.member_id) AS profiles
+          FROM dividends d
+         WHERE d.year = ${year}
+         ORDER BY d.created_at DESC
+      `;
       return { data, total: null };
     },
     { query: t.Partial(t.Object({ year: t.Numeric() })) },
   )
 
-  // POST /dividends/preview — preview dividend distribution
-  .post(
-    "/preview",
-    async ({ body }) => {
-      const { data: activeMembers } = await supabase
-        .from("profiles")
-        .select("id, full_name, member_no")
-        .eq("status", "active");
+  // GET /dividends/status — can dividends be run, and how much is there?
+  .get("/status", async () => ({
+    enabled: (await getSettings()).dividends_enabled,
+    available_surplus: (await balanceOf(acct.surplus)) / 100,
+  }))
 
-      if (!activeMembers?.length) throw new Error("No active members found");
+  .post("/preview", async ({ body }) => previewDividends(body.year, body.total_amount), {
+    body: runBody,
+  })
 
-      // Calculate total verified contributions for the year
-      const { data: contributions } = await supabase
-        .from("contributions")
-        .select("member_id, amount")
-        .eq("year", body.year)
-        .eq("payment_status", "success");
+  .get("/runs", async () => {
+    return await sql`
+      SELECT r.*, r.pool_kobo / 100.0 AS total_amount,
+             count(i.id)::int AS members,
+             count(i.id) FILTER (WHERE d.status = 'success')::int AS paid,
+             s.full_name AS secretary_name, p.full_name AS president_name
+        FROM dividend_runs r
+        LEFT JOIN dividend_items i ON i.run_id = r.id
+        LEFT JOIN dividends d ON d.id = i.dividend_id
+        LEFT JOIN admin_profiles s ON s.id = r.secretary_id
+        LEFT JOIN admin_profiles p ON p.id = r.president_id
+       GROUP BY r.id, s.full_name, p.full_name
+       ORDER BY r.created_at DESC
+    `;
+  })
 
-      // Aggregate contributions per member
-      const memberTotals: Record<string, number> = {};
-      let grandTotal = 0;
-      contributions?.forEach((c) => {
-        const amt = Number(c.amount);
-        memberTotals[c.member_id] = (memberTotals[c.member_id] ?? 0) + amt;
-        grandTotal += amt;
-      });
-
-      // Calculate dividends
-      const preview = activeMembers
-        .map((m) => {
-          const memberContrib = memberTotals[m.id] ?? 0;
-          const shareRatio = grandTotal > 0 ? memberContrib / grandTotal : 0;
-          const dividendAmount = parseFloat((body.total_amount * shareRatio).toFixed(2));
-          return {
-            member_id: m.id,
-            full_name: m.full_name,
-            member_no: m.member_no,
-            contribution_amount: memberContrib,
-            dividend_amount: dividendAmount,
-          };
-        })
-        .filter((d) => d.dividend_amount > 0);
-
-      return {
-        year: body.year,
-        total_amount: body.total_amount,
-        total_members: preview.length,
-        grand_total_contributions: grandTotal,
-        preview,
-      };
+  .get(
+    "/runs/:id",
+    async ({ params, set }) => {
+      const [run] = await sql`
+        SELECT r.*, r.pool_kobo / 100.0 AS total_amount FROM dividend_runs r WHERE r.id = ${params.id}
+      `;
+      if (!run) {
+        set.status = 404;
+        return { error: "Dividend list not found" };
+      }
+      const items = await sql`
+        SELECT i.id, i.member_id, m.full_name, m.member_no,
+               i.base_kobo / 100.0 AS held, i.amount_kobo / 100.0 AS amount,
+               coalesce(d.status, 'not approved') AS status
+          FROM dividend_items i
+          JOIN profiles m ON m.id = i.member_id
+          LEFT JOIN dividends d ON d.id = i.dividend_id
+         WHERE i.run_id = ${params.id}
+         ORDER BY m.member_no
+      `;
+      return { ...run, items };
     },
+    { params: uuidParam },
+  )
+
+  .post(
+    "/runs",
+    async ({ body, userId }) => createRun(body.year, body.total_amount, userId!),
     {
-      body: t.Object({
-        year: t.Number(),
-        total_amount: t.Number({ minimum: 1 }),
-      }),
+      beforeHandle: requireConfirm,
+      body: runBody,
     },
   )
 
-  // POST /dividends/distribute — execute dividend distribution
   .post(
-    "/distribute",
-    async ({ body, userId }) => {
-      const results = await distributeDividends(body.dividends, body.year);
+    "/runs/:id/sign",
+    async ({ params, userId, officerRole }) =>
+      signRun(params.id, { id: userId!, role: officerRole! }),
+    { beforeHandle: [requireOfficer, requireConfirm], params: uuidParam },
+  )
 
-      await writeAuditLog({
-        actor_id: userId!,
-        action: "dividend_distribute",
-        entity: "dividends",
-        metadata: { year: body.year, count: body.dividends.length },
-      });
+  .post("/runs/:id/pay", async ({ params, userId }) => payRun(params.id, userId!), {
+    beforeHandle: requireConfirm,
+    params: uuidParam,
+  })
 
-      return { results };
-    },
-    {
-      body: t.Object({
-        year: t.Number(),
-        dividends: t.Array(
-          t.Object({
-            member_id: t.String(),
-            amount: t.Number({ minimum: 1 }),
-          }),
-        ),
-      }),
-    },
-  );
+  .post("/runs/:id/cancel", async ({ params, userId }) => cancelRun(params.id, userId!), {
+    beforeHandle: requireConfirm,
+    params: uuidParam,
+  })
+
+  // Retired: it paid whatever list the browser sent.
+  .post("/distribute", ({ set }) => {
+    set.status = 410;
+    return {
+      error: "Dividends are now made as a list that two officers sign.",
+      reason: "use_dividend_runs",
+    };
+  });

@@ -1,23 +1,34 @@
 import Elysia, { t } from "elysia";
-import { supabaseAuth, supabase } from "@/lib/supabase";
+import {
+  ACCOUNT_CLOSED,
+  AuthError,
+  changePassword,
+  isAccountClosed,
+  refreshSession,
+  requestPasswordReset,
+  resetPassword,
+  signInWithPassword,
+  signOutAllSessions,
+  verifyAccessToken,
+} from "@/lib/auth";
+import { sql } from "@/lib/db";
 import { authenticate } from "@/middleware/authenticate";
 import { authRateLimit } from "@/middleware/rateLimiter";
+import { endedByClosing } from "@/services/accountClosure";
+import { issueConfirmation } from "@/services/money/confirm";
 import { NotificationService } from "@/services/notificationService";
-import {
-  assertRegistrationOpen,
-  RegistrationClosedError,
-} from "@/services/registrationWindow";
+import { writeAuditLog } from "@/utils/audit";
 
 /**
  * Authentication Routes
  *
  * Handles all authentication-related endpoints for the DOMICOOP platform.
  * Both admin and member users use the same authentication flow.
- * Role-based access control is enforced via middleware and RLS policies.
+ * Role-based access control is enforced via middleware and route handlers.
+ * Accounts, sessions and passwords are Neon Auth's (see src/lib/auth.ts).
  *
  * @module routes/auth
  * @requires Elysia
- * @requires supabaseAuth
  * @requires authenticate
  * @requires authRateLimit
  *
@@ -43,8 +54,8 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * @param {string} body.email - User's email address
    * @param {string} body.password - User's password (min 8 characters)
    * @returns {Object} 200 - Success response
-   * @returns {string} 200.access_token - JWT access token
-   * @returns {string} 200.refresh_token - JWT refresh token
+   * @returns {string} 200.access_token - JWT access token (15 minutes)
+   * @returns {string} 200.refresh_token - Opaque refresh token (the Neon Auth session)
    * @returns {number} 200.expires_in - Token expiration time in seconds
    * @returns {Object} 200.user - User information
    * @returns {string} 200.user.id - User UUID
@@ -53,6 +64,7 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * @returns {boolean} 200.user.email_verified - Whether email is verified
    * @returns {Error} 401 - Invalid credentials
    * @returns {Error} 403 - Email not verified (if REQUIRE_EMAIL_VERIFICATION=true)
+   * @returns {Error} 403 - `account_closed`, only when the password is right
    *
    * @example
    * ```typescript
@@ -65,9 +77,9 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    *
    * // Success Response
    * {
-   *   "access_token": "eyJhbGciOiJIUzI1NiIs...",
+   *   "access_token": "eyJhbGciOiJFZERTQSIs...",
    *   "refresh_token": "xxx",
-   *   "expires_in": 3600,
+   *   "expires_in": 900,
    *   "user": {
    *     "id": "uuid",
    *     "email": "user@example.com",
@@ -80,41 +92,39 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   .post(
     "/login",
     async ({ body, set }) => {
-      const { data, error } = await supabaseAuth.auth.signInWithPassword({
-        email: body.email,
-        password: body.password,
-      });
-      if (error) {
-        set.status = 401;
-        throw new Error(error.message);
+      let session;
+      try {
+        session = await signInWithPassword(body.email, body.password);
+      } catch (err) {
+        set.status = err instanceof AuthError ? err.status : 401;
+        throw new Error(err instanceof AuthError ? err.message : "Invalid login credentials");
       }
 
-      // Check if email is verified (if required by Supabase settings)
-      if (
-        !data.user!.email_confirmed_at &&
-        process.env.REQUIRE_EMAIL_VERIFICATION === "true"
-      ) {
+      if (await isAccountClosed(session.user.id)) {
+        await signOutAllSessions(session.user.id);
+        set.status = 403;
+        return ACCOUNT_CLOSED;
+      }
+
+      if (!session.user.email_verified && process.env.REQUIRE_EMAIL_VERIFICATION === "true") {
         set.status = 403;
         throw new Error(
           "Please verify your email before logging in. Check your inbox for the verification link.",
         );
       }
 
-      const { data: adminRow } = await supabase
-        .from("admin_profiles")
-        .select("id")
-        .eq("id", data.user!.id)
-        .maybeSingle();
+      const [adminRow] =
+        await sql`SELECT id FROM admin_profiles WHERE id = ${session.user.id}`;
 
       return {
-        access_token: data.session!.access_token,
-        refresh_token: data.session!.refresh_token,
-        expires_in: data.session!.expires_in,
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        expires_in: session.expires_in,
         user: {
-          id: data.user!.id,
-          email: data.user!.email,
+          id: session.user.id,
+          email: session.user.email,
           role: adminRow ? "admin" : "member",
-          email_verified: !!data.user!.email_confirmed_at,
+          email_verified: session.user.email_verified,
         },
       };
     },
@@ -127,138 +137,21 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   )
 
   /**
-   * Register new account
+   * Retired. It made members without a paid fee. Use POST /v1/registration/intent
+   * and then /v1/registration/apply.
    *
-   * @deprecated Superseded by `POST /v1/registration/apply`, which collects the
-   * full MEM membership form and requires the registration and social fees to
-   * be paid and verified before an account exists. This route is kept only for
-   * app builds already in the field, and creates a member with
-   * `registration_fee_paid = false` so admins can see who still owes.
-   *
-   * It is now gated on the same registration window as the new route: an
-   * always-open back door would defeat the point of a time-boxed intake.
-   *
-   * Creates a new user account with email, password, and complete profile information.
-   * All profile fields are collected in a single registration call.
-   * Sends verification email if email confirmation is enabled.
-   *
+   * @deprecated
    * @route POST /auth/register
-   * @group Authentication
-   * @param {Object} body - Request body
-   * @param {string} body.email - User's email address
-   * @param {string} body.password - User's password (min 8 characters)
-   * @param {string} body.full_name - User's full name (min 2 characters)
-   * @param {string} body.phone - User's phone number
-   * @param {string} body.address - User's physical address
-   * @param {string} body.bank_name - Name of the user's bank
-   * @param {string} body.bank_account - User's bank account number
-   * @param {string} body.bank_code - Bank identification code
-   * @param {string} [body.avatar_url] - Optional URL to user's profile photo
-   * @param {string} [body.next_of_kin] - Optional next of kin contact information
-   * @returns {Object} 200 - Success response
-   * @returns {string} 200.message - Success message
-   * @returns {string} 200.user_id - Created user UUID
-   * @returns {string} 200.email - User email
-   * @returns {Error} 400 - Validation error or email already exists
-   * @returns {Error} 403 - Registration is not currently open (body carries `reason`)
-   *
-   * @example
-   * ```typescript
-   * // Request
-   * POST /auth/register
-   * {
-   *   "email": "newuser@example.com",
-   *   "password": "password123",
-   *   "full_name": "John Doe",
-   *   "phone": "+1234567890",
-   *   "address": "123 Main Street, City",
-   *   "bank_name": "First National Bank",
-   *   "bank_account": "1234567890",
-   *   "bank_code": "FNB001",
-   *   "avatar_url": "https://example.com/avatars/user.jpg",
-   *   "next_of_kin": "Jane Doe - +0987654321"
-   * }
-   *
-   * // Success Response
-   * {
-   *   "message": "Registration successful. Your application is pending admin approval.",
-   *   "user_id": "uuid",
-   *   "email": "newuser@example.com"
-   * }
-   * ```
+   * @returns {Error} 410 - Always
    */
-  .post(
-    "/register",
-    async ({ body, set }) => {
-      try {
-        await assertRegistrationOpen();
-      } catch (err) {
-        if (err instanceof RegistrationClosedError) {
-          set.status = 403;
-          return { error: err.message, reason: err.reason };
-        }
-        throw err;
-      }
-
-      const { data, error } = await supabaseAuth.auth.signUp({
-        email: body.email,
-        password: body.password,
-        options: {
-          data: {
-            full_name: body.full_name,
-            phone: body.phone,
-            address: body.address,
-            bank_name: body.bank_name,
-            bank_account: body.bank_account,
-            bank_code: body.bank_code,
-            avatar_url: body.avatar_url,
-            next_of_kin: body.next_of_kin,
-          },
-        },
-      });
-
-      if (error) {
-        set.status = 400;
-        throw new Error(error.message);
-      }
-
-      // Profile will be auto-created by database trigger with all fields
-
-      // Surface the new pending application on the admin dashboard;
-      // never let a notification failure fail registration
-      NotificationService.getInstance()
-        .notify({
-          userIds: [],
-          type: "security",
-          title: "New member application",
-          body: `${body.full_name} has registered and is awaiting approval.`,
-          data: { event: "member_registered", member_id: data.user!.id },
-          notifyAdmins: true,
-          pushAdmins: true,
-        })
-        .catch((err) => console.error("Failed to notify admins of registration:", err));
-
-      return {
-        message: "Registration successful. Your application is pending admin approval.",
-        user_id: data.user!.id,
-        email: data.user!.email,
-      };
-    },
-    {
-      body: t.Object({
-        email: t.String({ format: "email" }),
-        password: t.String({ minLength: 8 }),
-        full_name: t.String({ minLength: 2 }),
-        phone: t.String(),
-        address: t.String(),
-        bank_name: t.String(),
-        bank_account: t.String(),
-        bank_code: t.String(),
-        avatar_url: t.Optional(t.String()),
-        next_of_kin: t.Optional(t.String()),
-      }),
-    },
-  )
+  .post("/register", ({ set }) => {
+    set.status = 410;
+    return {
+      error:
+        "Please update the app to register. Registration now starts with the fee payment.",
+      reason: "update_required",
+    };
+  })
 
   /**
    * Refresh access token
@@ -272,9 +165,10 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * @param {string} body.refresh_token - Valid refresh token
    * @returns {Object} 200 - Success response with new tokens
    * @returns {string} 200.access_token - New JWT access token
-   * @returns {string} 200.refresh_token - New JWT refresh token
+   * @returns {string} 200.refresh_token - Refresh token to use next time (may be unchanged)
    * @returns {number} 200.expires_in - Token expiration time in seconds
    * @returns {Error} 401 - Invalid or expired refresh token
+   * @returns {Error} 403 - `account_closed`
    *
    * @example
    * ```typescript
@@ -286,26 +180,37 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    *
    * // Success Response
    * {
-   *   "access_token": "eyJhbGciOiJIUzI1NiIs...",
+   *   "access_token": "eyJhbGciOiJFZERTQSIs...",
    *   "refresh_token": "xxx",
-   *   "expires_in": 3600
+   *   "expires_in": 900
    * }
    * ```
    */
   .post(
     "/refresh",
     async ({ body, set }) => {
-      const { data, error } = await supabaseAuth.auth.refreshSession({
-        refresh_token: body.refresh_token,
-      });
-      if (error) {
+      let session;
+      try {
+        session = await refreshSession(body.refresh_token);
+      } catch (err) {
+        if (await endedByClosing(body.refresh_token)) {
+          set.status = 403;
+          return ACCOUNT_CLOSED;
+        }
         set.status = 401;
-        throw new Error(error.message);
+        throw new Error(
+          err instanceof AuthError ? err.message : "Invalid or expired refresh token",
+        );
+      }
+      if (await isAccountClosed(session.user.id)) {
+        await signOutAllSessions(session.user.id);
+        set.status = 403;
+        return ACCOUNT_CLOSED;
       }
       return {
-        access_token: data.session!.access_token,
-        refresh_token: data.session!.refresh_token,
-        expires_in: data.session!.expires_in,
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        expires_in: session.expires_in,
       };
     },
     { body: t.Object({ refresh_token: t.String() }) },
@@ -314,8 +219,9 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   /**
    * Logout user
    *
-   * Signs out the user and invalidates their session token.
-   * Client should also clear stored tokens after calling this endpoint.
+   * Ends every session the user has (all devices), so no refresh token works
+   * afterwards. An access token already issued stays valid until it expires
+   * (at most 15 minutes): clients must discard it.
    *
    * @route POST /auth/logout
    * @group Authentication
@@ -337,16 +243,22 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * ```
    */
   .post("/logout", async ({ headers }) => {
-    const token = headers["authorization"]?.replace("Bearer ", "");
-    if (token) await supabaseAuth.auth.admin.signOut(token);
+    const token = headers["authorization"]?.replace("Bearer ", "").trim();
+    const user = token ? await verifyAccessToken(token) : null;
+    if (user) {
+      await signOutAllSessions(user.id).catch((err) =>
+        console.error(`[Logout] Could not end sessions for ${user.id}:`, err),
+      );
+    }
     return { success: true };
   })
 
   /**
    * Request password reset
    *
-   * Sends a password reset email to the specified address.
-   * Always returns success to prevent email enumeration attacks.
+   * Emails a one-time reset code to the specified address. The client then
+   * calls POST /auth/confirm-reset with the email, the code and the new
+   * password. Always returns success to prevent email enumeration attacks.
    *
    * @route POST /auth/reset-password
    * @group Authentication
@@ -365,18 +277,21 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    *
    * // Success Response (same regardless of email existence)
    * {
-   *   "message": "If that email is registered, a reset link has been sent."
+   *   "message": "If that email is registered, a reset code has been sent."
    * }
    * ```
    */
   .post(
     "/reset-password",
     async ({ body }) => {
-      await supabaseAuth.auth.resetPasswordForEmail(body.email, {
-        redirectTo: `${process.env.API_BASE_URL}/auth/confirm-reset`,
-      });
+      try {
+        await requestPasswordReset(body.email);
+      } catch (err) {
+        // Logged, not surfaced: the answer must not depend on the address
+        console.error("[ResetPassword] Could not send a reset code:", err);
+      }
       // Always return success — never leak whether email exists
-      return { message: "If that email is registered, a reset link has been sent." };
+      return { message: "If that email is registered, a reset code has been sent." };
     },
     { body: t.Object({ email: t.String({ format: "email" }) }) },
   )
@@ -384,23 +299,27 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   /**
    * Confirm password reset
    *
-   * Sets a new password after the user clicks the reset link in their email.
-   * The token from the email URL must be included in the Authorization header.
+   * Sets a new password with the code emailed by POST /auth/reset-password.
+   * This is also how accounts migrated from Supabase get a password: their
+   * old password hashes could not be carried over.
    *
    * @route POST /auth/confirm-reset
    * @group Authentication
    * @param {Object} body - Request body
+   * @param {string} body.email - The address the code was sent to
+   * @param {string} body.otp - The code from the email
    * @param {string} body.password - New password (min 8 characters)
    * @returns {Object} 200 - Success response
    * @returns {boolean} 200.success - Always true
-   * @returns {Error} 400 - Invalid token or weak password
+   * @returns {Error} 400 - Wrong or expired code, or weak password
    *
    * @example
    * ```typescript
    * // Request
    * POST /auth/confirm-reset
-   * Authorization: Bearer <reset-token-from-email>
    * {
+   *   "email": "user@example.com",
+   *   "otp": "123456",
    *   "password": "newpassword123"
    * }
    *
@@ -413,14 +332,23 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   .post(
     "/confirm-reset",
     async ({ body, set }) => {
-      const { error } = await supabaseAuth.auth.updateUser({ password: body.password });
-      if (error) {
+      try {
+        await resetPassword(body.email, body.otp, body.password);
+      } catch (err) {
         set.status = 400;
-        throw new Error(error.message);
+        throw new Error(
+          err instanceof AuthError ? err.message : "Invalid or expired reset code",
+        );
       }
       return { success: true };
     },
-    { body: t.Object({ password: t.String({ minLength: 8 }) }) },
+    {
+      body: t.Object({
+        email: t.String({ format: "email" }),
+        otp: t.String({ minLength: 4, maxLength: 12 }),
+        password: t.String({ minLength: 8 }),
+      }),
+    },
   )
 
   /**
@@ -434,8 +362,12 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   /**
    * Change password
    *
-   * Changes the user's password. Requires the current password for verification.
-   * Both admin and member users can use this endpoint.
+   * Checks the current password, sets the new one, then ends every other
+   * session and every x-money-confirm pass. Members and admins can use it.
+   *
+   * Send this device's `refresh_token` to keep it signed in. Without it, or
+   * with someone else's, every session ends. An access token already given
+   * out keeps working until it expires, at most 15 minutes later.
    *
    * @route POST /auth/change-password
    * @group Authentication
@@ -443,11 +375,17 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * @param {Object} body - Request body
    * @param {string} body.current_password - Current password
    * @param {string} body.new_password - New password (min 8 characters)
+   * @param {string} [body.refresh_token] - The session to keep
    * @returns {Object} 200 - Success response
    * @returns {boolean} 200.success - Always true
    * @returns {string} 200.message - Success message
-   * @returns {Error} 401 - Current password is incorrect
-   * @returns {Error} 400 - New password doesn't meet requirements
+   * @returns {Error} 400 - `password_not_accepted`
+   * @returns {Error} 401 - `not_signed_in`
+   * @returns {Error} 403 - `wrong_password` or `account_closed`
+   * @returns {Error} 422 - `same_password` or `invalid_input`
+   * @returns {Error} 429 - `too_many_attempts`
+   * @returns {Error} 500 - `sessions_not_ended` (the password did change) or `server_error`
+   * @returns {Error} 502 - `auth_unavailable`
    *
    * @example
    * ```typescript
@@ -456,7 +394,8 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * Authorization: Bearer <token>
    * {
    *   "current_password": "oldpassword123",
-   *   "new_password": "newpassword123"
+   *   "new_password": "newpassword123",
+   *   "refresh_token": "xxx"
    * }
    *
    * // Success Response
@@ -468,35 +407,92 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    */
   .post(
     "/change-password",
-    async ({ body, set, user }) => {
-      // First verify current password
-      const { error: verifyError } = await supabaseAuth.auth.signInWithPassword({
-        email: user!.email!,
-        password: body.current_password,
-      });
-
-      if (verifyError) {
-        set.status = 401;
-        throw new Error("Current password is incorrect");
+    async ({ body, set, user, isAdmin }) => {
+      try {
+        await changePassword(user!.email, body.current_password, body.new_password);
+      } catch (err) {
+        if (!(err instanceof AuthError)) throw err;
+        set.status = err.status;
+        return { error: err.message, reason: err.code };
       }
 
-      // Then update to new password
-      const { error } = await supabaseAuth.auth.updateUser({
-        password: body.new_password,
-      });
+      try {
+        await sql.begin(async (tx) => {
+          const ended = await signOutAllSessions(user!.id, body.refresh_token, tx);
+          await tx`DELETE FROM money_confirmations WHERE user_id = ${user!.id}`;
+          await writeAuditLog(
+            {
+              actor_id: user!.id,
+              action: "change_password",
+              entity: isAdmin ? "admin_profiles" : "profiles",
+              entity_id: user!.id,
+              metadata: { sessions_ended: ended.length },
+            },
+            tx,
+          );
+        });
+      } catch (err) {
+        console.error(`[ChangePassword] Changed for ${user!.id}, sessions not ended:`, err);
+        set.status = 500;
+        return {
+          error:
+            "Your password was changed, but your other devices could not be signed out. Sign out to end every session.",
+          reason: "sessions_not_ended",
+        };
+      }
 
-      if (error) {
-        set.status = 400;
-        throw new Error(error.message);
+      // Notifications belong to a member profile, which most admins do not have.
+      try {
+        const [profile] = await sql`SELECT 1 FROM profiles WHERE id = ${user!.id}`;
+        if (profile) {
+          await NotificationService.getInstance().notify({
+            userIds: [user!.id],
+            type: "security",
+            title: "Your password was changed",
+            body: "If you did not do this, call the office now.",
+            data: { event: "password_changed", member_id: user!.id },
+          });
+        }
+      } catch (err) {
+        console.error(`[ChangePassword] Could not notify ${user!.id}:`, err);
       }
       return { success: true, message: "Password changed successfully" };
     },
     {
       body: t.Object({
-        current_password: t.String({ minLength: 8 }),
+        current_password: t.String({ minLength: 1 }),
         new_password: t.String({ minLength: 8 }),
+        refresh_token: t.Optional(t.String()),
       }),
     },
+  )
+
+  /**
+   * Enter the password again before an action that moves money or power.
+   * Send the returned token in the x-money-confirm header for five minutes.
+   *
+   * @route POST /auth/confirm-password
+   * @group Authentication
+   * @security Bearer
+   * @returns {string} 200.confirm_token
+   * @returns {Error} 403 - Wrong password
+   */
+  .post(
+    "/confirm-password",
+    async ({ body, user, set }) => {
+      try {
+        return await issueConfirmation({
+          id: user!.id,
+          email: user!.email,
+          password: body.password,
+        });
+      } catch (err) {
+        if (!(err instanceof AuthError)) throw err;
+        set.status = err.status;
+        return { error: err.message, reason: err.code ?? "wrong_password" };
+      }
+    },
+    { body: t.Object({ password: t.String({ minLength: 1 }) }) },
   )
 
   /**
@@ -533,21 +529,16 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   .post(
     "/expo-token",
     async ({ userId, body }) => {
-      await supabase
-        .from("profiles")
-        .update({ expo_push_token: body.expo_push_token })
-        .eq("id", userId!);
+      await sql`UPDATE profiles SET expo_push_token = ${body.expo_push_token} WHERE id = ${userId!}`;
       // Push delivery reads from notification_devices — mirror the token
       // there so app builds still using this legacy endpoint keep working.
       // New builds should use POST /notifications/devices instead.
-      await supabase.from("notification_devices").upsert(
-        {
-          member_id: userId!,
-          token: body.expo_push_token,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "token" },
-      );
+      await sql`
+        INSERT INTO notification_devices (member_id, token, updated_at)
+        VALUES (${userId!}, ${body.expo_push_token}, now())
+        ON CONFLICT (token) DO UPDATE
+          SET member_id = EXCLUDED.member_id, updated_at = EXCLUDED.updated_at
+      `;
       return { success: true };
     },
     { body: t.Object({ expo_push_token: t.String() }) },

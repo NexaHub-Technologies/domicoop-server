@@ -1,43 +1,12 @@
 /**
- * Paystack API Client
+ * Paystack API client: payments in, bank lookups, transfers out.
  *
- * Provides typed methods for interacting with Paystack's API including:
- * - Transaction initialization and verification
- * - Bank listing and account verification
- * - Transfer recipients management
- * - Fund transfers (disbursements)
- * - Webhook event handling
- *
- * @module lib/paystack
- * @requires environment PAYSTACK_SECRET_KEY
- *
- * @example
- * ```typescript
- * import { paystack } from './lib/paystack';
- *
- * // Initialize a payment transaction
- * const transaction = await paystack.initializeTransaction({
- *   email: 'customer@example.com',
- *   amount: 50000,
- *   reference: 'REF-' + Date.now()
- * });
- * ```
+ * Needs PAYSTACK_SECRET_KEY. PAYSTACK_BASE_URL points tests at a pretend
+ * Paystack. Amounts are whole kobo everywhere.
  */
 
 const BASE = process.env.PAYSTACK_BASE_URL ?? "https://api.paystack.co";
 const SECRET = process.env.PAYSTACK_SECRET_KEY!;
-
-/**
- * Response from initializing a Paystack transaction
- */
-export interface PaystackInitializeResponse {
-  /** URL to redirect customer for payment */
-  authorization_url: string;
-  /** Access code for the transaction */
-  access_code: string;
-  /** Unique reference for the transaction */
-  reference: string;
-}
 
 /**
  * Full transaction verification response from Paystack
@@ -378,142 +347,164 @@ export interface PaystackTransferEvent {
 }
 
 /**
- * Internal request handler for Paystack API
+ * Something went wrong talking to Paystack.
  *
- * @param path - API endpoint path
- * @param options - Fetch request options
- * @returns Parsed response data
- * @throws Error if Paystack returns unsuccessful response
+ * `definite` is the part that matters for money. True means Paystack read the
+ * request and said no. False means we don't know what happened (no reply, a
+ * broken reply, a server error): the transfer may or may not be on its way,
+ * so it must be looked up, never sent again.
  */
-async function paystackRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${SECRET}`,
-      "Content-Type": "application/json",
-      ...options.headers,
-    },
+export class PaystackError extends Error {
+  constructor(
+    message: string,
+    readonly definite: boolean,
+    readonly status?: number,
+  ) {
+    super(message);
+    this.name = "PaystackError";
+  }
+
+  /** Paystack has no record of what we asked about. */
+  get notFound(): boolean {
+    return this.definite && (this.status === 404 || /not found/i.test(this.message));
+  }
+}
+
+const TIMEOUT_MS = Number(process.env.PAYSTACK_TIMEOUT_MS ?? 15_000);
+
+/**
+ * Make an authenticated request to the Paystack API. Always ends within the
+ * time limit, and only ever throws PaystackError.
+ */
+async function paystackRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  onBody?: (body: Record<string, unknown>) => void,
+): Promise<T> {
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      ...options,
+      headers: {
+        Authorization: `Bearer ${SECRET}`,
+        "Content-Type": "application/json",
+        ...options.headers,
+      },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    text = await res.text();
+  } catch (err) {
+    throw new PaystackError(
+      `Paystack did not answer: ${err instanceof Error ? err.message : "network error"}`,
+      false,
+    );
+  }
+
+  let json: { status?: boolean; message?: string; data?: T } | null = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // handled below
+  }
+  if (!json || typeof json !== "object") {
+    throw new PaystackError(
+      `Paystack sent an unreadable reply (${res.status})`,
+      false,
+      res.status,
+    );
+  }
+  if (!json.status || !res.ok) {
+    // 5xx and 429 say nothing about whether the request was carried out
+    const definite = res.status < 500 && res.status !== 429 && res.status !== 408;
+    throw new PaystackError(
+      json.message || `Paystack error ${res.status}`,
+      definite,
+      res.status,
+    );
+  }
+  onBody?.(json as Record<string, unknown>);
+  return json.data as T;
+}
+
+/** Any value placed in a Paystack address goes through here. */
+const enc = encodeURIComponent;
+
+/** Paystack amounts are whole kobo. Anything else is a bug: stop before sending. */
+function wholeKobo(amount: number): number {
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    throw new Error(`Not a whole kobo amount: ${amount}`);
+  }
+  return amount;
+}
+
+/** One page of a Paystack list call, with paging details. */
+interface ListResult<T> {
+  data: T[];
+  meta?: { pageCount?: number };
+}
+
+/** Like paystackRequest, but keeps `meta` (the page count). */
+async function paystackList<T>(path: string): Promise<ListResult<T>> {
+  let meta: ListResult<T>["meta"];
+  const data = await paystackRequest<T[]>(path, {}, (body) => {
+    meta = body.meta as ListResult<T>["meta"];
   });
-  const json = (await res.json()) as { status: boolean; message: string; data: T };
-  if (!json.status) throw new Error(json.message);
-  return json.data;
+  return { data: data ?? [], meta };
+}
+
+export interface PaystackSettlement {
+  id: number;
+  status: string;
+  currency: string;
+  /** Kobo paid into the cooperative's bank account. */
+  total_amount: number;
+  settlement_date: string;
+}
+
+export interface PaystackTransferState {
+  status: string;
+  reference: string;
+  amount: number;
+  transfer_code: string;
+  fee_charged?: number;
 }
 
 /**
- * Paystack API Client
+ * Paystack API client.
  *
- * Typed methods for all Paystack operations used in DOMICOOP:
- * - Payment transactions (collection)
- * - Bank listing and account verification
- * - Transfer recipients and disbursements
- *
- * @example
- * ```typescript
- * // Verify member's bank account before disbursement
- * const account = await paystack.resolveAccount('0123456789', '044');
- * console.log(account.account_name); // 'JOHN DOE'
- *
- * // Create recipient and initiate transfer
- * const recipient = await paystack.createTransferRecipient({
- *   name: 'John Doe',
- *   account_number: '0123456789',
- *   bank_code: '044'
- * });
- *
- * const transfer = await paystack.initiateTransfer({
- *   amount: 50000, // ₦500 in kobo
- *   recipient: recipient.recipient_code,
- *   reference: 'loan-abc123',
- *   reason: 'Loan disbursement'
- * });
- * ```
+ * All amounts are whole kobo. All failures are PaystackError: check
+ * `definite` before deciding that something did not happen.
  */
 export const paystack = {
-  /**
-   * Initialize a payment transaction
-   *
-   * Creates a payment session and returns an authorization URL
-   * where the customer can complete payment.
-   *
-   * @param payload - Transaction parameters
-   * @param payload.email - Customer's email address
-   * @param payload.amount - Amount in Naira (converted to kobo internally)
-   * @param payload.reference - Unique transaction reference
-   * @param payload.metadata - Optional custom metadata
-   * @param payload.callback_url - Optional redirect URL after payment
-   * @returns Authorization URL, access code, and reference
-   *
-   * @example
-   * ```typescript
-   * const result = await paystack.initializeTransaction({
-   *   email: 'member@email.com',
-   *   amount: 50000,
-   *   reference: 'CONTRIB-123456',
-   *   metadata: { member_id: 'uuid', type: 'contribution' }
-   * });
-   * // Returns: { authorization_url, access_code, reference }
-   * ```
-   */
-  initializeTransaction: (payload: {
-    email: string;
-    amount: number;
-    reference: string;
-    metadata?: Record<string, unknown>;
-    callback_url?: string;
-  }): Promise<PaystackInitializeResponse> =>
-    paystackRequest<PaystackInitializeResponse>("/transaction/initialize", {
-      method: "POST",
-      body: JSON.stringify({
-        ...payload,
-        amount: payload.amount * 100,
-      }),
-    }),
-
-  /**
-   * Verify a transaction by reference
-   *
-   * Checks the status of a previously initialized transaction.
-   *
-   * @param reference - The transaction reference to verify
-   * @returns Full transaction details including status, customer info, and payment data
-   *
-   * @example
-   * ```typnce
-   *
-   * Checks the status of a previously initialized transaction.
-   *
-   * @param reference - The transaction reference to verify
-   * @returns Full transaction details including status, customer info, and payment data
-   *
-   * @example
-   * ```typescript
-   * const result = await paystack.verifyTransaction('CONTRIB-123456');
-   * if (result.status === 'success') {
-   *   console.log('Payment verified:', result.amount, result.currency);
-   * }
-   * ```
-   */
+  /** Look up money coming in, by reference. */
   verifyTransaction: (reference: string): Promise<PaystackVerifyResponse["data"]> =>
-    paystackRequest<PaystackVerifyResponse["data"]>(`/transaction/verify/${reference}`),
+    paystackRequest(`/transaction/verify/${enc(reference)}`),
 
-  /**
-   * List available banks
-   *
-   * Fetches the list of banks supported by Paystack for Nigeria (NGN currency).
-   * Use this to populate bank selection dropdowns for members.
-   *
-   * @param params - Optional filter parameters
-   * @param params.perPage - Number of results per page (max 100)
-   * @param params.page - Page number
-   * @returns List of banks with pagination metadata
-   *
-   * @example
-   * ```typescript
-   * // Get Nigerian banks
-   * const banks = await paystack.listBanks();
-   * banks.data.forEach(bank => console.log(bank.name, bank.code));
-   * ```
-   */
+  /** Successful payments between two times, newest first. */
+  listSuccessfulTransactions: (from: Date, to: Date, page = 1) =>
+    paystackList<PaystackVerifyResponse["data"]>(
+      `/transaction?status=success&perPage=100&page=${page}&from=${enc(from.toISOString())}&to=${enc(to.toISOString())}`,
+    ),
+
+  listTransfers: (from: Date, to: Date, page = 1) =>
+    paystackList<PaystackTransferState>(
+      `/transfer?perPage=100&page=${page}&from=${enc(from.toISOString())}&to=${enc(to.toISOString())}`,
+    ),
+
+  listSettlements: (from: Date, to: Date, page = 1) =>
+    paystackList<PaystackSettlement>(
+      `/settlement?status=success&perPage=100&page=${page}&from=${enc(from.toISOString())}&to=${enc(to.toISOString())}`,
+    ),
+
+  /** Our Paystack balance, in kobo. */
+  balance: async (): Promise<number> => {
+    const rows = await paystackRequest<{ currency: string; balance: number }[]>("/balance");
+    const ngn = rows.find((r) => r.currency === "NGN");
+    if (!ngn) throw new PaystackError("Paystack returned no naira balance", false);
+    return ngn.balance;
+  },
+
   listBanks: (params?: {
     perPage?: number;
     page?: number;
@@ -522,221 +513,74 @@ export const paystack = {
     query.set("currency", "NGN");
     if (params?.perPage) query.set("perPage", params.perPage.toString());
     if (params?.page) query.set("page", params.page.toString());
-    const queryString = query.toString();
-    return paystackRequest<PaystackBankListResponse>(`/bank?${queryString}`);
+    return paystackRequest<PaystackBankListResponse>(`/bank?${query.toString()}`);
   },
 
-  /**
-   * Verify a bank account number
-   *
-   * Resolves an account number to get the account holder's name.
-   * Use this to validate member bank details before creating recipients.
-   *
-   * @param accountNumber - Bank account number
-   * @param bankCode - Bank code (from listBanks)
-   * @returns Account holder name, account number, bank code, and bank name
-   *
-   * @example
-   * ```typescript
-   * const verification = await paystack.resolveAccount('0123456789', '044');
-   * console.log(verification.account_name); // 'JOHN DOE'
-   * console.log(verification.bank_name); // 'Access Bank'
-   * ```
-   */
+  /** The name a bank has for an account. Check it before paying anyone. */
   resolveAccount: (
     accountNumber: string,
     bankCode: string,
   ): Promise<PaystackAccountVerification> =>
-    paystackRequest<PaystackAccountVerification>(
-      `/bank/resolve?account_number=${accountNumber}&bank_code=${bankCode}`,
+    paystackRequest(
+      `/bank/resolve?account_number=${enc(accountNumber)}&bank_code=${enc(bankCode)}`,
     ),
 
-  /**
-   * Create a transfer recipient
-   *
-   * Creates a reusable recipient entity for sending money to a bank account.
-   * A duplicate account number returns the existing recipient.
-   *
-   * @param payload - Recipient parameters
-   * @param payload.name - Recipient's name
-   * @param payload.account_number - Bank account number
-   * @param payload.bank_code - Bank code
-   * @param payload.currency - Currency code (defaults to NGN)
-   * @param payload.type - Recipient type (defaults to nuban)
-   * @returns The created recipient's code
-   *
-   * @example
-   * ```typescript
-   * const recipient = await paystack.createTransferRecipient({
-   *   name: 'John Doe',
-   *   account_number: '0123456789',
-   *   bank_code: '044'
-   * });
-   * // Returns: { recipient_code: 'RCP_xxxxx' }
-   * // Save recipient_code to member profile for future transfers
-   * ```
-   */
   createTransferRecipient: (payload: {
     name: string;
     account_number: string;
     bank_code: string;
-    currency?: string;
-    type?: string;
   }): Promise<{ recipient_code: string }> =>
-    paystackRequest<{ recipient_code: string }>("/transferrecipient", {
+    paystackRequest("/transferrecipient", {
       method: "POST",
-      body: JSON.stringify({
-        type: "nuban",
-        currency: "NGN",
-        ...payload,
-      }),
+      body: JSON.stringify({ type: "nuban", currency: "NGN", ...payload }),
     }),
 
-  /**
-   * Initiate a fund transfer
-   *
-   * Sends money from your Paystack balance to a recipient.
-   * Amount is converted to kobo internally.
-   *
-   * @param payload - Transfer parameters
-   * @param payload.source - Source of funds (defaults to 'balance')
-   * @param payload.amount - Amount in Naira (converted to kobo)
-   * @param payload.recipient - Recipient code from createTransferRecipient
-   * @param payload.reference - Unique transfer reference
-   * @param payload.reason - Transfer narration
-   * @param payload.currency - Currency code (defaults to NGN)
-   * @returns Transfer code, reference, and status
-   *
-   * @example
-   * ```typescript
-   * const transfer = await paystack.initiateTransfer({
-   *   amount: 50000, // ₦50,000
-   *   recipient: 'RCP_xxxxx',
-   *   reference: 'loan-abc123-1700000000000',
-   *   reason: 'Loan disbursement for John Doe'
-   * });
-   *
-   * if (transfer.status === 'success') {
-   *   console.log('Transfer completed:', transfer.transfer_code);
-   * } else if (transfer.status === 'pending') {
-   *   console.log('Awaiting OTP confirmation');
-   * }
-   * ```
-   */
+  /** Send money. `reference` must already be saved in payouts. */
   initiateTransfer: (payload: {
-    source?: string;
-    amount: number;
+    amountKobo: number;
     recipient: string;
-    reference?: string;
-    reason?: string;
-    currency?: string;
-  }): Promise<{ transfer_code: string; reference: string; status: TransferStatus }> =>
-    paystackRequest<{ transfer_code: string; reference: string; status: TransferStatus }>(
-      "/transfer",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          source: "balance",
-          currency: "NGN",
-          ...payload,
-          amount: payload.amount * 100,
-        }),
-      },
-    ),
+    reference: string;
+    reason: string;
+  }): Promise<PaystackTransferState> => {
+    const amount = wholeKobo(payload.amountKobo);
+    return paystackRequest("/transfer", {
+      method: "POST",
+      body: JSON.stringify({
+        source: "balance",
+        currency: "NGN",
+        amount,
+        recipient: payload.recipient,
+        reference: payload.reference,
+        reason: payload.reason,
+      }),
+    });
+  },
 
-  /**
-   * Verify a transfer by reference
-   *
-   * Checks the current status of a transfer.
-   *
-   * @param reference - The transfer reference
-   * @returns Full transfer details including status
-   *
-   * @example
-   * ```typescript
-   * const transfer = await paystack.verifyTransfer('loan-abc123-1700000000000');
-   * console.log(transfer.status); // 'success', 'pending', or 'failed'
-   * ```
-   */
-  verifyTransfer: (reference: string): Promise<PaystackTransferEventData> =>
-    paystackRequest<PaystackTransferEventData>(`/transfer/verify/${reference}`),
+  /** Look up money going out, by reference. */
+  verifyTransfer: (reference: string): Promise<PaystackTransferState> =>
+    paystackRequest(`/transfer/verify/${enc(reference)}`),
 
-  /**
-   * Finalize a transfer requiring OTP
-   *
-   * Completes a transfer that was initiated but requires OTP verification.
-   *
-   * @param payload - Finalization parameters
-   * @param payload.transfer_code - The transfer code from initiateTransfer
-   * @param payload.otp - One-time password from phone/SMS
-   * @returns Updated transfer object
-   *
-   * @example
-   * ```typescript
-   * const result = await paystack.finalizeTransfer({
-   *   transfer_code: 'TRF_xxxxx',
-   *   otp: '123456'
-   * });
-   * ```
-   */
+  /** Confirm a transfer with the code Paystack sent to the business phone. */
   finalizeTransfer: (payload: {
     transfer_code: string;
     otp: string;
-  }): Promise<PaystackTransfer> =>
-    paystackRequest<PaystackTransfer>("/transfer/finalize_transfer", {
+  }): Promise<PaystackTransferState> =>
+    paystackRequest("/transfer/finalize_transfer", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
-  /**
-   * Resend a transfer OTP
-   *
-   * Generates a new OTP and sends it to the business phone. Note: this
-   * invalidates any previously sent code — only the newest OTP will verify.
-   * `reason` must be "transfer" (the live API rejects anything else).
-   *
-   * @param transfer_code - The transfer code from initiateTransfer
-   */
+  /** A new code is sent; older codes stop working. */
   resendTransferOtp: (transfer_code: string): Promise<void> =>
-    paystackRequest<void>("/transfer/resend_otp", {
+    paystackRequest("/transfer/resend_otp", {
       method: "POST",
       body: JSON.stringify({ transfer_code, reason: "transfer" }),
     }),
 
-  /**
-   * List transfers
-   *
-   * Fetches a paginated list of transfers on your integration.
-   *
-   * @param params - Optional filter parameters
-   * @param params.perPage - Number of results per page
-   * @param params.page - Page number
-   * @param params.status - Filter by transfer status
-   * @returns List of transfers with pagination metadata
-   *
-   * @example
-   * ```typescript
-   * // Get all successful transfers
-   * const transfers = await paystack.listTransfers({ status: 'success' });
-   * transfers.data.forEach(t => console.log(t.reference, t.amount));
-   * ```
-   */
-  listTransfers: (params?: {
-    perPage?: number;
-    page?: number;
-    status?: TransferStatus;
-  }): Promise<{
-    data: PaystackTransfer[];
-    meta: { total: number; perPage: number; page: number; pageCount: number };
-  }> => {
-    const query = new URLSearchParams();
-    if (params?.perPage) query.set("perPage", params.perPage.toString());
-    if (params?.page) query.set("page", params.page.toString());
-    if (params?.status) query.set("status", params.status);
-    const queryString = query.toString();
-    return paystackRequest<{
-      data: PaystackTransfer[];
-      meta: { total: number; perPage: number; page: number; pageCount: number };
-    }>(`/transfer${queryString ? `?${queryString}` : ""}`);
-  },
+  /** Send a payment back to whoever paid it. */
+  refund: (reference: string, amountKobo: number): Promise<{ id: number; status: string }> =>
+    paystackRequest("/refund", {
+      method: "POST",
+      body: JSON.stringify({ transaction: reference, amount: wholeKobo(amountKobo) }),
+    }),
 };

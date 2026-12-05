@@ -1,6 +1,6 @@
 import { PDFDocument, StandardFonts, rgb, type PDFPage, type PDFFont } from "pdf-lib";
-import { supabase } from "@/lib/supabase";
-import { DOCUMENTS_BUCKET, uploadDocument } from "@/services/signatures";
+import { downloadDocument, uploadDocument } from "@/services/signatures";
+import { sql, type Row } from "@/lib/db";
 import { amountInWords } from "@/utils/amountInWords";
 import { installmentCount } from "@/services/loanSchedule";
 
@@ -119,12 +119,7 @@ function drawField(
 /** Fetch a stored signature PNG. Returns null when absent or unreadable. */
 async function loadSignature(path: string | null): Promise<Uint8Array | null> {
   if (!path) return null;
-  const { data, error } = await supabase.storage.from(DOCUMENTS_BUCKET).download(path);
-  if (error || !data) {
-    console.error(`[Bond] Could not read signature ${path}:`, error?.message);
-    return null;
-  }
-  return new Uint8Array(await data.arrayBuffer());
+  return downloadDocument(path);
 }
 
 async function drawSignature(
@@ -355,24 +350,29 @@ export async function buildBondPdf(data: BondData): Promise<Uint8Array> {
  * on", because the approval itself has already been recorded.
  */
 export async function renderLoanBond(loanId: string): Promise<string | null> {
-  const { data: loan, error } = await supabase
-    .from("loans")
-    .select("*, profiles(full_name, member_no)")
-    .eq("id", loanId)
-    .single();
+  const [loan] = await sql<
+    (Row<"loans"> & { profiles: { full_name: string; member_no: string | null } | null })[]
+  >`
+    SELECT l.*,
+           (SELECT json_build_object('full_name', p.full_name, 'member_no', p.member_no)
+              FROM profiles p WHERE p.id = l.member_id) AS profiles
+      FROM loans l
+     WHERE l.id = ${loanId}
+  `.catch((error) => {
+    console.error(`[Bond] Loan ${loanId} not readable:`, error.message);
+    return [];
+  });
 
-  if (error || !loan) {
-    console.error(`[Bond] Loan ${loanId} not readable:`, error?.message);
+  if (!loan) {
+    console.error(`[Bond] Loan ${loanId} not found`);
     return null;
   }
 
-  const [{ data: guarantors }, { data: approvals }] = await Promise.all([
-    supabase
-      .from("loan_guarantors")
-      .select("*")
-      .eq("loan_id", loanId)
-      .order("position", { ascending: true }),
-    supabase.from("loan_approvals").select("*").eq("loan_id", loanId),
+  const [guarantors, approvals] = await Promise.all([
+    sql<Row<"loan_guarantors">[]>`
+      SELECT * FROM loan_guarantors WHERE loan_id = ${loanId} ORDER BY position ASC
+    `,
+    sql<Row<"loan_approvals">[]>`SELECT * FROM loan_approvals WHERE loan_id = ${loanId}`,
   ]);
 
   const officers = await Promise.all(
@@ -386,7 +386,7 @@ export async function renderLoanBond(loanId: string): Promise<string | null> {
   );
 
   const bytes = await buildBondPdf({
-    member_name: (loan.profiles as { full_name?: string } | null)?.full_name ?? "",
+    member_name: loan.profiles?.full_name ?? "",
     principal: Number(loan.amount_approved ?? loan.amount_requested),
     interest_rate: Number(loan.interest_rate ?? 0),
     purpose: loan.purpose,
@@ -422,10 +422,8 @@ export async function renderLoanBond(loanId: string): Promise<string | null> {
 
 /** Officer names are read at render time so a renamed officer shows correctly. */
 async function officerName(officerId: string): Promise<string> {
-  const { data } = await supabase
-    .from("admin_profiles")
-    .select("full_name")
-    .eq("id", officerId)
-    .maybeSingle();
-  return data?.full_name ?? "";
+  const [row] = await sql<{ full_name: string }[]>`
+    SELECT full_name FROM admin_profiles WHERE id = ${officerId}
+  `;
+  return row?.full_name ?? "";
 }
