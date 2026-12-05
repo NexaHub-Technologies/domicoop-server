@@ -22,7 +22,7 @@ const year = new Date().getUTCFullYear() - 1;
 beforeAll(async () => {
   fake.reset();
   t = await team();
-  await owner`UPDATE profiles SET status = 'suspended'`;
+  await owner`UPDATE profiles SET status = 'suspended' WHERE status <> 'closed'`;
   for (const amount of [20_000, 33_333, 50_001]) {
     const m = await newMember();
     members.push(m);

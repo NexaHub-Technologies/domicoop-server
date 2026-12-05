@@ -111,6 +111,9 @@ async function payingMember(memberId: string): Promise<{ email: string; status: 
       "Account suspended. Please contact support for assistance.",
     );
   }
+  if (member.status === "closed") {
+    throw new MoneyError(403, "account_closed", "This account is closed.");
+  }
   return { email: member.email, status: member.status };
 }
 

@@ -277,7 +277,13 @@ Once the server is running, visit:
 - `GET /members/me` - Get current member profile
 - `PATCH /members/me` - Update profile
 - `GET /members/me/security` - Get security info
+- `POST /members/me/closure-request` - Request account closure (requires `x-money-confirm`)
+- `GET /members/me/closure-request` - Get latest closure request and blockers
+- `DELETE /members/me/closure-request` - Cancel a pending closure request
 - `PATCH /members/me/preferences` - Update preferences
+- `GET /members/closure-requests` - List closure requests (admin)
+- `POST /members/closure-requests/:id/close` - Close a member account after blockers clear (admin, requires `x-money-confirm`)
+- `POST /members/closure-requests/:id/reject` - Reject a request with a note (admin)
 
 #### Admins (`/admins`)
 Admin accounts live in the dedicated `admin_profiles` table, separate from member `profiles`. **A row in `admin_profiles` is what grants admin authorization** (the old `profiles.role = 'admin'` flag no longer does). All `/admins` routes require an existing admin.

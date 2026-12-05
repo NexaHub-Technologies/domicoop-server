@@ -1,9 +1,10 @@
 import Elysia from "elysia";
+import { ACCOUNT_CLOSED } from "../lib/auth";
 import { sql } from "../lib/db";
 
 /**
  * Middleware to require active account status
- * Blocks access to financial operations for pending/suspended users
+ * Blocks access to financial operations for pending/suspended/closed users
  * Must be used AFTER authenticate middleware
  */
 export const requireActive = new Elysia({ name: "requireActive" }).derive(
@@ -34,6 +35,11 @@ export const requireActive = new Elysia({ name: "requireActive" }).derive(
     if (profile.status === "suspended") {
       set.status = 403;
       throw new Error("Account suspended. Please contact support for assistance.");
+    }
+
+    if (profile.status === "closed") {
+      set.status = 403;
+      throw new Error(ACCOUNT_CLOSED.error);
     }
 
     // Only active users can proceed

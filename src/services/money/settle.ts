@@ -163,12 +163,16 @@ export async function settleCharge(charge: Charge, actor: Actor): Promise<Outcom
     if (charge.email && charge.email !== intent.email.toLowerCase()) {
       return keepUnmatched(tx, charge, actor, "Paid from a different email address.", intent);
     }
-    if (intent.member_id && intent.purpose === "contribution") {
+    if (intent.member_id) {
+      // Locked, so the account cannot close between this check and the credit.
       const [member] = await tx<{ status: string }[]>`
-        SELECT status FROM profiles WHERE id = ${intent.member_id}
+        SELECT status FROM profiles WHERE id = ${intent.member_id} FOR NO KEY UPDATE
       `;
-      if (member.status === "suspended") {
+      if (member.status === "suspended" && intent.purpose === "contribution") {
         return keepUnmatched(tx, charge, actor, "The member is suspended.", intent);
+      }
+      if (member.status === "closed") {
+        return keepUnmatched(tx, charge, actor, "The member's account is closed.", intent);
       }
     }
 

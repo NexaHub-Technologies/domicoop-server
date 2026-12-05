@@ -111,6 +111,9 @@ export async function memberBankAccount(memberId: string, db: Db = sql): Promise
   if (member.status === "suspended") {
     throw new MoneyError(409, "member_suspended", "This member is suspended.");
   }
+  if (member.status === "closed") {
+    throw new MoneyError(409, "account_closed", "This member's account is closed.");
+  }
   if (!member.bank_account || !member.bank_code) {
     throw new MoneyError(422, "no_bank_account", "The member has no bank account on file.");
   }

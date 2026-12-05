@@ -296,17 +296,26 @@ Authorization: Bearer <recovery-token-from-email-link>
 
 ## 9. `POST /auth/change-password` — change password
 
-**Requires Bearer token.** Verifies the current password before updating.
+**Requires Bearer token.** Verifies the current password before updating. Send
+the current device's refresh token to keep that session; every other session
+ends. If `refresh_token` is missing or belongs to another user, every session
+ends, including this device. Access tokens already issued may still work until
+they expire (at most 15 minutes). This applies to admins too.
 
 ```json
 // request
-{ "current_password": "oldpassword123", "new_password": "newpassword123" }
+{
+  "current_password": "oldpassword123",
+  "new_password": "newpassword123",
+  "refresh_token": "current-device-refresh-token"
+}
 ```
 
 | Field | Type | Required | Constraint |
 | --- | --- | --- | --- |
-| `current_password` | string | yes | min 8 chars |
+| `current_password` | string | yes | min 1 char |
 | `new_password` | string | yes | min 8 chars |
+| `refresh_token` | string | no | this user's session to keep |
 
 ```json
 // 200
@@ -315,8 +324,20 @@ Authorization: Bearer <recovery-token-from-email-link>
 
 | Status | Body | Meaning |
 | --- | --- | --- |
-| 401 | `{ "error": "Current password is incorrect" }` | verification failed |
-| 400 | `{ "error": "…" }` | new password rejected by Supabase |
+| 403 | `{ "error": "Your current password is not correct.", "reason": "wrong_password" }` | current password is wrong; this is not an expired-login response |
+| 422 | `{ "error": "The new password must be different from the current one.", "reason": "same_password" }` | new password matches current password |
+| 400 | `{ "error": "…", "reason": "password_not_accepted" }` | auth service rejected the new password |
+| 502 | `{ "error": "…", "reason": "auth_unavailable" }` | auth service could not confirm the password change |
+| 500 | `{ "error": "…", "reason": "sessions_not_ended" }` | password changed, but the server could not end sessions |
+
+All change-password errors include both `error` and `reason`. A short wrong
+current password is checked and receives the same 403 `wrong_password` reply.
+The route audits `change_password`, clears outstanding money-confirm passes,
+and attempts a `security` notification for members. Notification failure does
+not fail the password change. Admin clients currently send only the two
+password fields, so their request ends every admin session; the app should ask
+the admin to sign in again. The admin client's `authedRequest` will see a 403
+for a wrong password, rather than its prior 401 expired-login signal.
 
 Note: verifying the current password counts as a login attempt against the
 10/min auth rate limit.
@@ -341,7 +362,48 @@ Note: verifying the current password counts as a login attempt against the
 
 ---
 
-## 11. Quick reference
+## 11. Member account closure
+
+Members can ask to close an account with a valid `x-money-confirm` token. An
+accepted request does not suspend the account; an admin must close it after
+settlement. The account retains its profile and all money records. A request
+may include a reason up to 500 characters:
+
+```http
+POST /v1/members/me/closure-request
+Authorization: Bearer <access-token>
+x-money-confirm: <confirm-token>
+Content-Type: application/json
+```
+
+```json
+{ "reason": "I am moving away" }
+```
+
+```json
+// 201
+{ "request": { "id": "uuid", "status": "pending" }, "blockers": [] }
+```
+
+The complete request object contains its id, member, reason, status and
+timestamps. Blockers explain outstanding loans, balances, payouts, requests,
+payments or guarantor obligations. If ledger balances are not authoritative,
+`balance_unconfirmed` blocks closing. A second pending request returns
+`409 { "error": "You have already asked to close your account.", "reason": "already_requested" }`.
+Admins receive `403` with reason `members_only`.
+
+`GET /v1/members/me/closure-request` returns `{ "request": null, "blockers": [...] }`
+when there is no request. `DELETE` cancels a pending request. Admins list
+requests at `GET /v1/members/closure-requests`; close with
+`POST /v1/members/closure-requests/:id/close` and `x-money-confirm`, or reject
+with `POST /v1/members/closure-requests/:id/reject` and `{ "note": "…" }`.
+Closing returns 409 `blocked` with a `blockers` array until every blocker is
+settled. Once closed, login and refresh return 403 `account_closed` only after
+valid credentials, and signed-in API and WebSocket access is refused.
+
+---
+
+## 12. Quick reference
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -353,13 +415,19 @@ Note: verifying the current password counts as a login attempt against the
 | POST | `/auth/confirm-reset` | recovery token | Set new password |
 | POST | `/auth/change-password` | Bearer | Change password (verifies current) |
 | POST | `/auth/expo-token` | Bearer | Store push token (legacy) |
+| POST | `/members/me/closure-request` | Member + confirmation | Ask to close account |
+| GET | `/members/me/closure-request` | Member | Get latest request and blockers |
+| DELETE | `/members/me/closure-request` | Member | Cancel pending request |
+| GET | `/members/closure-requests` | Admin | List requests and blockers |
+| POST | `/members/closure-requests/:id/close` | Admin + confirmation | Close an account |
+| POST | `/members/closure-requests/:id/reject` | Admin | Reject with a note |
 
 Removed (now 404): `POST /auth/oauth/google`, `POST /auth/link/google`,
 `POST /auth/resend-verification`.
 
 ---
 
-## 12. Notes for implementers
+## 13. Notes for implementers
 
 - **One login path.** There is no OAuth of any kind. If the app still shows a
   Google button, it is calling a dead endpoint.

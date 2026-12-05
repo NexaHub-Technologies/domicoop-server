@@ -165,7 +165,15 @@ async function assertNoDispute(tx: Tx, memberId: string): Promise<void> {
 async function checkTarget(tx: Tx, input: RequestInput, amountKobo: number) {
   const purpose = need(input.purpose, "what the payment is for");
   const memberId = need(input.member_id, "the member");
-  await requireMember(tx, memberId);
+  const member = await requireMember(tx, memberId);
+  // A loan can come back after closing (a payment bounces), and can still be repaid.
+  if (member.status === "closed" && purpose !== "loan_repayment") {
+    throw new MoneyError(
+      409,
+      "account_closed",
+      "This account is closed. Send the money back to whoever paid it.",
+    );
+  }
   if (purpose === "contribution") {
     assertMonth(need(input.month, "the month"));
     assertContribution(amountKobo);

@@ -1,14 +1,20 @@
-/** A pretend Neon Auth: passwords in memory, users in the test database. */
+/** A pretend Neon Auth: passwords in memory, users and sessions in the test database. */
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import postgres from "postgres";
 
 const passwords = new Map<string, { id: string; password: string; name: string }>();
-const sessions = new Map<string, string>();
+const trouble = new Map<string, number>();
 let key: CryptoKey;
 let issuer = "";
 
 export function setPassword(email: string, id: string, password: string, name = "Test") {
   passwords.set(email.toLowerCase(), { id, password, name });
+}
+
+/** Make one path answer with this status until it is cleared. */
+export function setTrouble(path: string, status: number | null) {
+  if (status === null) trouble.delete(path);
+  else trouble.set(path, status);
 }
 
 export async function tokenFor(id: string, email: string): Promise<string> {
@@ -34,13 +40,26 @@ export async function startFakeAuth(): Promise<{ url: string }> {
     async fetch(req) {
       const path = new URL(req.url).pathname;
       const body = req.method === "POST" ? ((await req.json().catch(() => ({}))) as any) : {};
-      const withCookie = (data: unknown, email: string) => {
-        const session = crypto.randomUUID();
-        sessions.set(session, email);
+      const withCookie = async (data: unknown, userId: string) => {
+        const token = crypto.randomUUID().replaceAll("-", "");
+        await sql()`INSERT INTO neon_auth.session ("userId", token) VALUES (${userId}, ${token})`;
         return Response.json(data, {
-          headers: { "set-cookie": `__Secure-neon-auth.session_token=${session}; Path=/` },
+          headers: {
+            "set-cookie": `__Secure-neon-auth.session_token=${token}.signature%3D; Path=/`,
+          },
         });
       };
+      // The cookie is the session's token and a signature.
+      const session = req.headers.get("cookie")?.split("=")[1]?.split(".")[0] ?? "";
+      const signedIn = async () => {
+        const [row] = await sql()`
+          SELECT u.id, u.email FROM neon_auth.session s JOIN neon_auth."user" u ON u.id = s."userId"
+           WHERE s.token = ${session}
+        `;
+        return row && passwords.has(row.email) ? (row as { id: string; email: string }) : null;
+      };
+      const status = trouble.get(path);
+      if (status) return Response.json({ message: "Trouble" }, { status });
       if (path.endsWith("/jwks.json")) return Response.json({ keys: [jwk] });
       if (path === "/sign-in/email") {
         const email = String(body.email).toLowerCase();
@@ -50,7 +69,7 @@ export async function startFakeAuth(): Promise<{ url: string }> {
         }
         return withCookie(
           { user: { id: user.id, email, name: user.name, emailVerified: true } },
-          email,
+          user.id,
         );
       }
       if (path === "/sign-up/email") {
@@ -77,10 +96,32 @@ export async function startFakeAuth(): Promise<{ url: string }> {
         });
       }
       if (path === "/token") {
-        const session = req.headers.get("cookie")?.split("=")[1] ?? "";
-        const user = passwords.get(sessions.get(session) ?? "");
+        const user = await signedIn();
         if (!user) return Response.json({}, { status: 401 });
-        return Response.json({ token: await tokenFor(user.id, sessions.get(session)!) });
+        return Response.json({ token: await tokenFor(user.id, user.email) });
+      }
+      if (path === "/sign-out") {
+        await sql()`DELETE FROM neon_auth.session WHERE token = ${session}`;
+        return Response.json({ success: true });
+      }
+      if (path === "/change-password") {
+        const user = await signedIn();
+        if (!user) return Response.json({ message: "Unauthorized" }, { status: 401 });
+        const stored = passwords.get(user.email)!;
+        if (stored.password !== body.currentPassword) {
+          return Response.json(
+            { message: "Invalid password", code: "INVALID_PASSWORD" },
+            { status: 400 },
+          );
+        }
+        if (String(body.newPassword).length > 128) {
+          return Response.json(
+            { message: "Password too long", code: "PASSWORD_TOO_LONG" },
+            { status: 400 },
+          );
+        }
+        stored.password = body.newPassword;
+        return Response.json({ user: { id: user.id } });
       }
       return Response.json({ success: true });
     },

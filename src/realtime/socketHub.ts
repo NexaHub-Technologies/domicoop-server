@@ -43,6 +43,8 @@ export type NotificationSocket = ServerWebSocket<SocketData>;
 export interface Frame {
   topic: string;
   message: object;
+  /** Close the sockets after sending this, because the account was closed. */
+  close?: boolean;
 }
 
 type RelayMode = "postgres" | "local";
@@ -99,13 +101,14 @@ export function removeSocket(ws: NotificationSocket): void {
 }
 
 function deliverLocal(frames: Frame[]): void {
-  for (const { topic, message } of frames) {
+  for (const { topic, message, close } of frames) {
     const sockets = socketsByTopic.get(topic);
     if (!sockets?.size) continue;
     const payload = JSON.stringify(message);
     for (const ws of sockets) {
       try {
         ws.send(payload);
+        if (close) ws.close(4403, "account_closed");
       } catch (error) {
         console.error(`[SocketHub] Send to ${topic} failed:`, error);
       }
@@ -126,7 +129,9 @@ function packFrames(frames: Frame[]): string[] {
     const json = JSON.stringify(frame);
     const bytes = Buffer.byteLength(json);
     if (bytes + 2 > MAX_PAYLOAD_BYTES) {
-      console.error(`[SocketHub] Frame for ${frame.topic} is ${bytes} bytes; too big to relay`);
+      console.error(
+        `[SocketHub] Frame for ${frame.topic} is ${bytes} bytes; too big to relay`,
+      );
       continue;
     }
     if (batch.length && size + bytes + 1 > MAX_PAYLOAD_BYTES) {

@@ -71,6 +71,18 @@ export class AuthError extends Error {
   }
 }
 
+export const ACCOUNT_CLOSED = {
+  error: "This account is closed. Contact the office if you need your records.",
+  reason: "account_closed",
+};
+
+/** A good access token for an account that has since been closed. */
+export class AccountClosedError extends Error {
+  constructor() {
+    super(ACCOUNT_CLOSED.error);
+  }
+}
+
 const BASE_URL = process.env.NEON_AUTH_BASE_URL;
 if (!BASE_URL) throw new Error("Missing NEON_AUTH_BASE_URL");
 const ORIGIN = process.env.NEON_AUTH_ORIGIN ?? "http://localhost:3000";
@@ -198,9 +210,33 @@ export async function signOutSession(refreshToken: string): Promise<void> {
   await authRequest("/sign-out", { body: {}, session: refreshToken }).catch(() => {});
 }
 
-/** End every session a user has, on every device. */
-export async function signOutAllSessions(userId: string): Promise<void> {
-  await sql`DELETE FROM neon_auth.session WHERE "userId" = ${userId}`;
+/** The session a refresh token stands for: the part before its signature. */
+export const sessionOf = (refreshToken: string): string => refreshToken.split(".")[0];
+
+/**
+ * End every session a user has, on every device, and return them. `keep` is a
+ * refresh token whose session stays, if it is this user's own.
+ */
+export async function signOutAllSessions(
+  userId: string,
+  keep = "",
+  db: Db = sql,
+): Promise<string[]> {
+  const rows = await db<{ token: string }[]>`
+    DELETE FROM neon_auth.session WHERE "userId" = ${userId} AND token <> ${sessionOf(keep)}
+    RETURNING token
+  `;
+  return rows.map((row) => row.token);
+}
+
+/** Is this the login of a closed member? An admin's own closed profile does not count. */
+export async function isAccountClosed(userId: string): Promise<boolean> {
+  const rows = await sql`
+    SELECT 1 FROM public.profiles p
+     WHERE p.id = ${userId} AND p.status = 'closed'
+       AND NOT EXISTS (SELECT 1 FROM public.admin_profiles a WHERE a.id = p.id)
+  `;
+  return rows.length > 0;
 }
 
 /**
@@ -304,38 +340,64 @@ export async function resetPassword(
   if (res.status !== 200) throw failure(res, "Invalid or expired reset code", 400);
 }
 
-/** Check a signed-in user's password. Throws AuthError 403 when it is wrong. Leaves no session behind. */
-export async function checkPassword(email: string, password: string): Promise<void> {
-  const res = await authRequest<{ user?: BetterAuthUser }>("/sign-in/email", {
-    body: { email, password },
-  });
-  if (res.status >= 500) throw failure(res, "Could not check the password", 502);
-  if (res.status !== 200 || !res.sessionCookie) {
-    throw new AuthError("That password is not correct.", 403, "wrong_password");
-  }
-  await signOutSession(res.sessionCookie);
+const authUnavailable = (message: string) => new AuthError(message, 502, "auth_unavailable");
+
+/**
+ * Sign in to prove a password. Returns the session this opens, for the caller
+ * to end. Only Neon Auth's own "no" (401) means the password is wrong.
+ */
+async function provePassword(email: string, password: string, wrong: string): Promise<string> {
+  const res = await authRequest("/sign-in/email", { body: { email, password } }).catch(
+    () => null,
+  );
+  if (res?.status === 200 && res.sessionCookie) return res.sessionCookie;
+  if (res?.status === 401) throw new AuthError(wrong, 403, "wrong_password");
+  throw authUnavailable("Could not check the password. Try again in a minute.");
 }
 
-/** Change a signed-in user's password, checking the current one first. */
+/** Check a signed-in user's password. Throws AuthError 403 when it is wrong. Leaves no session behind. */
+export async function checkPassword(email: string, password: string): Promise<void> {
+  const session = await provePassword(email, password, "That password is not correct.");
+  await signOutSession(session);
+}
+
+/** Change a signed-in user's password, checking the current one first. Every failure is an AuthError. */
 export async function changePassword(
   email: string,
   currentPassword: string,
   newPassword: string,
 ): Promise<void> {
-  const signIn = await authRequest<{ user?: BetterAuthUser }>("/sign-in/email", {
-    body: { email, password: currentPassword },
-  });
-  if (signIn.status !== 200 || !signIn.sessionCookie) {
-    throw new AuthError("Current password is incorrect", 401);
-  }
+  const session = await provePassword(
+    email,
+    currentPassword,
+    "Your current password is not correct.",
+  );
   try {
+    if (newPassword === currentPassword) {
+      throw new AuthError(
+        "The new password must be different from the current one.",
+        422,
+        "same_password",
+      );
+    }
     const res = await authRequest("/change-password", {
       body: { currentPassword, newPassword, revokeOtherSessions: false },
-      session: signIn.sessionCookie,
-    });
-    if (res.status !== 200) throw failure(res, "Could not change password", 400);
+      session,
+    }).catch(() => null);
+    if (res?.status === 400) {
+      throw new AuthError(
+        failure(res, "The new password was not accepted.").message,
+        400,
+        "password_not_accepted",
+      );
+    }
+    if (res?.status !== 200) {
+      throw authUnavailable(
+        "We could not confirm the change. Try signing in with your new password, then with the old one.",
+      );
+    }
   } finally {
-    await signOutSession(signIn.sessionCookie);
+    await signOutSession(session);
   }
 }
 
@@ -370,7 +432,9 @@ export async function verifyAccessToken(token: string): Promise<AuthUser | null>
 
 /**
  * Resolve an access token to a user and admin status. Shared by the REST
- * `authenticate` middleware and the WebSocket upgrade handler.
+ * `authenticate` middleware and the WebSocket upgrade handler. Throws
+ * AccountClosedError for a closed member, whose token may still have minutes
+ * to run. An admin is not stopped by their own closed profile.
  */
 export async function resolveUserFromToken(token: string): Promise<ResolvedUser | null> {
   const user = await verifyAccessToken(token);
@@ -379,18 +443,29 @@ export async function resolveUserFromToken(token: string): Promise<ResolvedUser 
   // Admin authorization lives in admin_profiles: a row there is what makes an
   // account an admin. A database error must not silently demote an admin,
   // so it propagates (500) instead of reading as "not an admin".
-  const [adminRow] = await sql<{ officer_role: string | null; is_super_admin: boolean }[]>`
-    SELECT officer_role, is_super_admin FROM public.admin_profiles WHERE id = ${user.id}
+  const [row] = await sql<
+    {
+      is_admin: boolean;
+      officer_role: string | null;
+      is_super_admin: boolean | null;
+      member_status: string | null;
+    }[]
+  >`
+    SELECT a.id IS NOT NULL AS is_admin, a.officer_role, a.is_super_admin,
+           p.status AS member_status
+      FROM (SELECT ${user.id}::uuid AS id) u
+      LEFT JOIN public.admin_profiles a ON a.id = u.id
+      LEFT JOIN public.profiles p ON p.id = u.id
   `;
-  const isAdmin = !!adminRow;
+  if (!row.is_admin && row.member_status === "closed") throw new AccountClosedError();
 
   return {
     user,
-    role: isAdmin ? "admin" : "member",
-    isAdmin,
+    role: row.is_admin ? "admin" : "member",
+    isAdmin: row.is_admin,
     userId: user.id,
-    officerRole: (adminRow?.officer_role as OfficerRole | null) ?? null,
-    isSuperAdmin: adminRow?.is_super_admin === true,
+    officerRole: row.officer_role as OfficerRole | null,
+    isSuperAdmin: row.is_super_admin === true,
   };
 }
 

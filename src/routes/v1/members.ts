@@ -14,7 +14,20 @@ import { paginationQS, paginate, uuidParam } from "@/utils/validators";
 import { NotificationService } from "@/services/notificationService";
 import { signedSignatureUrl } from "@/services/memberRegistration";
 import { getSettings, MoneyError } from "@/services/money/core";
-import { CONFIRM_HEADER, CONFIRM_REQUIRED, isConfirmed } from "@/services/money/confirm";
+import {
+  CONFIRM_HEADER,
+  CONFIRM_REQUIRED,
+  isConfirmed,
+  requireConfirm,
+} from "@/services/money/confirm";
+import {
+  cancelClosure,
+  closeAccount,
+  latestClosureRequest,
+  listClosureRequests,
+  rejectClosure,
+  requestClosure,
+} from "@/services/accountClosure";
 
 /** What a member gets back about themselves. */
 const OWN_COLUMNS = [
@@ -33,6 +46,16 @@ const OWN_COLUMNS = [
   "avatar_url",
   "created_at",
 ];
+
+const stillClosed = () =>
+  new MoneyError(409, "account_closed", "This account is closed. It cannot be opened again.");
+
+/** beforeHandle hook: the office closes admin accounts another way. */
+function membersOnly({ set, ...ctx }: any): unknown {
+  if (!ctx.isAdmin) return undefined;
+  set.status = 403;
+  return { error: "Only members can ask to close their account.", reason: "members_only" };
+}
 
 /** When a new account may be paid to. The first account a member ever adds has no wait. */
 async function bankUsableFrom(before: Row<"profiles">): Promise<string | null> {
@@ -167,8 +190,96 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
     };
   })
 
+  /**
+   * Ask to close the account. Never refused because of money: `blockers` says
+   * what must be settled first, and the account works until an admin closes it.
+   *
+   * @route POST /members/me/closure-request
+   * @group Members
+   * @returns {Object} 201 - `request` and `blockers`
+   * @returns {Error} 403 - `confirm_password` or `members_only`
+   * @returns {Error} 409 - `already_requested`
+   */
+  .post(
+    "/me/closure-request",
+    async ({ userId, body, set }) => {
+      const result = await requestClosure(userId!, body?.reason);
+      set.status = 201;
+      return result;
+    },
+    {
+      beforeHandle: [membersOnly, requireConfirm],
+      body: t.Optional(t.Object({ reason: t.Optional(t.String({ maxLength: 500 })) })),
+    },
+  )
+
+  // The latest request, or null, and what still blocks closing
+  .get("/me/closure-request", async ({ userId }) => latestClosureRequest(userId!), {
+    beforeHandle: membersOnly,
+  })
+
+  .delete("/me/closure-request", async ({ userId }) => cancelClosure(userId!), {
+    beforeHandle: membersOnly,
+  })
+
   // Admin routes
   .use(requireAdmin)
+
+  // Pending first, then newest. Only pending requests carry blockers.
+  .get(
+    "/closure-requests",
+    async ({ query }) => {
+      const { from, to } = paginate(query.page, query.limit);
+      const { data, total } = await listClosureRequests({
+        status: query.status,
+        from,
+        size: to - from + 1,
+      });
+      return { data, total, page: query.page ?? 1, limit: query.limit ?? 20 };
+    },
+    {
+      query: t.Composite([
+        paginationQS,
+        t.Object({
+          status: t.Optional(
+            t.Union([
+              t.Literal("pending"),
+              t.Literal("cancelled"),
+              t.Literal("rejected"),
+              t.Literal("closed"),
+              t.Literal("all"),
+            ]),
+          ),
+        }),
+      ]),
+    },
+  )
+
+  /**
+   * Close the member's account. It cannot be opened again.
+   *
+   * @route POST /members/closure-requests/:id/close
+   * @group Members
+   * @returns {Object} 200 - `request`
+   * @returns {Error} 403 - `confirm_password` or `own_account`
+   * @returns {Error} 404 - `request_not_found`
+   * @returns {Error} 409 - `blocked` (with `blockers`) or `already_decided`
+   */
+  .post(
+    "/closure-requests/:id/close",
+    async ({ params, userId }) => closeAccount(params.id, userId!),
+    { beforeHandle: requireConfirm, params: uuidParam },
+  )
+
+  // Say no, and tell the member why
+  .post(
+    "/closure-requests/:id/reject",
+    async ({ params, body, userId }) => rejectClosure(params.id, userId!, body.note.trim()),
+    {
+      params: uuidParam,
+      body: t.Object({ note: t.String({ pattern: "\\S", minLength: 5, maxLength: 500 }) }),
+    },
+  )
 
   // Admin creates a new member account (admin-only)
   .post(
@@ -268,6 +379,7 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
           SELECT * FROM profiles WHERE id = ${params.id} FOR UPDATE
         `;
         if (!before) return null;
+        if (body.status && before.status === "closed") throw stillClosed();
         if (body.status === "active" && before.status !== "active" && !before.member_no) {
           throw new MoneyError(
             409,
@@ -333,7 +445,7 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
    * @group Members
    * @returns {Object} 200 - The updated member row, including `member_no`
    * @returns {Error} 404 - Member not found
-   * @returns {Error} 409 - The registration fee is neither paid nor waived
+   * @returns {Error} 409 - The registration fee is neither paid nor waived, or the account is closed
    */
   .post(
     "/:id/approve",
@@ -346,6 +458,7 @@ export const memberRoutes = new Elysia({ prefix: "/members" })
           (Row<"profiles"> & { registration_fee_waived_at: string | null })[]
         >`SELECT * FROM profiles WHERE id = ${params.id} AND status <> 'active' FOR UPDATE`;
         if (!before) return undefined;
+        if (before.status === "closed") throw stillClosed();
         if (
           !before.member_no &&
           !before.registration_fee_paid &&

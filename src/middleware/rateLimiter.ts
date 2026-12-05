@@ -2,7 +2,7 @@ import { rateLimit, DefaultContext, type Context, type Options } from "elysia-ra
 import { sql } from "@/lib/db";
 
 const errResponse = (msg: string) =>
-  new Response(JSON.stringify({ error: msg }), {
+  new Response(JSON.stringify({ error: msg, reason: "too_many_attempts" }), {
     status: 429,
     headers: { "Content-Type": "application/json" },
   });
@@ -112,7 +112,9 @@ export async function pruneRateLimits(): Promise<{
   error?: string;
 }> {
   try {
-    const [{ deleted }] = await sql<{ deleted: number }[]>`SELECT prune_rate_limits() AS deleted`;
+    const [{ deleted }] = await sql<
+      { deleted: number }[]
+    >`SELECT prune_rate_limits() AS deleted`;
     return { success: true, deletedCount: deleted };
   } catch (error) {
     const message = (error as Error).message;
