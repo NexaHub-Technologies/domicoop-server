@@ -3,6 +3,7 @@ import { cors } from "@elysiajs/cors";
 import { swagger } from "@elysiajs/swagger";
 import { logger } from "@bogeychan/elysia-logger";
 import { v1Routes } from "@/routes/v1";
+import { ACCOUNT_CLOSED, AccountClosedError } from "@/lib/auth";
 import { pgCode } from "@/lib/db";
 import { MoneyError } from "@/services/money/core";
 
@@ -54,17 +55,28 @@ export const app = new Elysia()
   .use(swagger({ documentation: { info: { title: "DOMICOOP API", version: "2.0.0" } } }))
 
   // Must come before the routes: Elysia only applies it to what follows.
-  .onError(({ code, error, set }) => {
+  .onError(({ code, error, set, path }) => {
     const err = error as Error;
+    // The apps act on the reason of every change-password error.
+    const why = (reason: string) =>
+      path.startsWith("/v1/auth/change-password") ? { reason } : {};
     if (error instanceof MoneyError) {
       set.status = error.status;
       return { error: error.message, reason: error.reason, ...error.details };
+    }
+    if (error instanceof AccountClosedError) {
+      set.status = 403;
+      return ACCOUNT_CLOSED;
     }
     if (code === "VALIDATION") {
       // Its message repeats everything that was sent, passwords included, so
       // only the part that says what is wrong leaves here, and nothing is logged.
       set.status = 422;
-      return { error: "Validation failed", message: validationSummary(err.message) };
+      return {
+        error: "Validation failed",
+        message: validationSummary(err.message),
+        ...why("invalid_input"),
+      };
     }
     console.error(`[${code}]`, err.message);
     // A database rule refused it (the guards in migrations 0006 to 0008).
@@ -79,7 +91,12 @@ export const app = new Elysia()
     const status = typeof set.status === "number" && set.status >= 400 ? set.status : 500;
     set.status = status;
     // Unexpected failures can carry database details, which stay in the log.
-    return { error: status === 500 ? "Internal server error" : err.message };
+    return {
+      error: status === 500 ? "Internal server error" : err.message,
+      ...why(
+        status === 401 ? "not_signed_in" : status === 500 ? "server_error" : "invalid_input",
+      ),
+    };
   })
 
   // Root route - API info

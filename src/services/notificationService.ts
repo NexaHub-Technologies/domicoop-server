@@ -374,9 +374,11 @@ export class NotificationService {
       let devices: { member_id: string; token: string }[];
       try {
         devices = await sql<{ member_id: string; token: string }[]>`
-          SELECT member_id, token
-            FROM notification_devices
-           WHERE member_id = ANY(${userIds}::uuid[])
+          SELECT d.member_id, d.token
+            FROM notification_devices d JOIN profiles p ON p.id = d.member_id
+           WHERE d.member_id = ANY(${userIds}::uuid[])
+             AND (p.status <> 'closed'
+                  OR EXISTS (SELECT 1 FROM admin_profiles a WHERE a.id = p.id))
         `;
       } catch (error) {
         console.error("Error fetching devices for push:", error);
@@ -514,7 +516,11 @@ export class NotificationService {
     const [data] = await sql<
       Pick<
         Row<"notification_preferences">,
-        "push_enabled" | "loan_enabled" | "contribution_enabled" | "dividend_enabled" | "meeting_enabled"
+        | "push_enabled"
+        | "loan_enabled"
+        | "contribution_enabled"
+        | "dividend_enabled"
+        | "meeting_enabled"
       >[]
     >`
       SELECT push_enabled, loan_enabled, contribution_enabled, dividend_enabled, meeting_enabled
@@ -561,7 +567,7 @@ export class NotificationService {
         SELECT id FROM profiles
          WHERE true
            ${target.role ? sql`AND role = ${target.role}` : sql``}
-           ${target.all ? sql`` : sql`AND status = 'active'`}
+           ${target.all ? sql`AND status <> 'closed'` : sql`AND status = 'active'`}
       `;
       return rows.map((p) => p.id);
     } catch (error) {

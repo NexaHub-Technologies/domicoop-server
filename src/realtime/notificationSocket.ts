@@ -8,11 +8,14 @@
  *
  * - Auth: the access token (Neon Auth JWT) as `?token=` (browsers cannot set
  *   headers on WebSocket connections) or an `Authorization: Bearer` header.
- *   401 with a plain-text reason when it is missing or invalid.
+ *   401 with a plain-text reason when it is missing or invalid, 403 when the
+ *   account is closed.
  * - On open: `{ type: "connected", timestamp, channels }`.
  * - Channels: `user-<id>` for everyone, plus `admin-notifications` for admins.
  * - Client messages: `{ type: "ping" }` → `{ type: "pong", timestamp }`,
  *   `{ type: "ack", id }` is logged, malformed JSON → `{ type: "error" }`.
+ * - When the member's account is closed: `{ type: "account_closed" }`, then the
+ *   server closes the socket with code 4403.
  *
  * Delivery across instances is handled by socketHub (Postgres LISTEN/NOTIFY).
  *
@@ -23,7 +26,7 @@
  */
 
 import type { Server, WebSocketHandler } from "bun";
-import { resolveUserFromToken } from "@/lib/auth";
+import { AccountClosedError, resolveUserFromToken, type ResolvedUser } from "@/lib/auth";
 import {
   abandonUpgrade,
   addSocket,
@@ -62,7 +65,13 @@ export async function upgradeNotificationSocket(
 
   if (!token) return plain(401, "Missing token (use ?token= or Authorization header)");
 
-  const resolved = await resolveUserFromToken(token);
+  let resolved: ResolvedUser | null;
+  try {
+    resolved = await resolveUserFromToken(token);
+  } catch (err) {
+    if (err instanceof AccountClosedError) return plain(403, err.message);
+    throw err;
+  }
   if (!resolved) return plain(401, "Invalid or expired token");
 
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {

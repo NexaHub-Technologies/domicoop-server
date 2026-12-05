@@ -1,7 +1,9 @@
 import Elysia, { t } from "elysia";
 import {
+  ACCOUNT_CLOSED,
   AuthError,
   changePassword,
+  isAccountClosed,
   refreshSession,
   requestPasswordReset,
   resetPassword,
@@ -12,7 +14,10 @@ import {
 import { sql } from "@/lib/db";
 import { authenticate } from "@/middleware/authenticate";
 import { authRateLimit } from "@/middleware/rateLimiter";
+import { endedByClosing } from "@/services/accountClosure";
 import { issueConfirmation } from "@/services/money/confirm";
+import { NotificationService } from "@/services/notificationService";
+import { writeAuditLog } from "@/utils/audit";
 
 /**
  * Authentication Routes
@@ -59,6 +64,7 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * @returns {boolean} 200.user.email_verified - Whether email is verified
    * @returns {Error} 401 - Invalid credentials
    * @returns {Error} 403 - Email not verified (if REQUIRE_EMAIL_VERIFICATION=true)
+   * @returns {Error} 403 - `account_closed`, only when the password is right
    *
    * @example
    * ```typescript
@@ -92,6 +98,12 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
       } catch (err) {
         set.status = err instanceof AuthError ? err.status : 401;
         throw new Error(err instanceof AuthError ? err.message : "Invalid login credentials");
+      }
+
+      if (await isAccountClosed(session.user.id)) {
+        await signOutAllSessions(session.user.id);
+        set.status = 403;
+        return ACCOUNT_CLOSED;
       }
 
       if (!session.user.email_verified && process.env.REQUIRE_EMAIL_VERIFICATION === "true") {
@@ -156,6 +168,7 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * @returns {string} 200.refresh_token - Refresh token to use next time (may be unchanged)
    * @returns {number} 200.expires_in - Token expiration time in seconds
    * @returns {Error} 401 - Invalid or expired refresh token
+   * @returns {Error} 403 - `account_closed`
    *
    * @example
    * ```typescript
@@ -176,19 +189,29 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   .post(
     "/refresh",
     async ({ body, set }) => {
+      let session;
       try {
-        const session = await refreshSession(body.refresh_token);
-        return {
-          access_token: session.access_token,
-          refresh_token: session.refresh_token,
-          expires_in: session.expires_in,
-        };
+        session = await refreshSession(body.refresh_token);
       } catch (err) {
+        if (await endedByClosing(body.refresh_token)) {
+          set.status = 403;
+          return ACCOUNT_CLOSED;
+        }
         set.status = 401;
         throw new Error(
           err instanceof AuthError ? err.message : "Invalid or expired refresh token",
         );
       }
+      if (await isAccountClosed(session.user.id)) {
+        await signOutAllSessions(session.user.id);
+        set.status = 403;
+        return ACCOUNT_CLOSED;
+      }
+      return {
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        expires_in: session.expires_in,
+      };
     },
     { body: t.Object({ refresh_token: t.String() }) },
   )
@@ -339,8 +362,12 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
   /**
    * Change password
    *
-   * Changes the user's password. Requires the current password for verification.
-   * Both admin and member users can use this endpoint.
+   * Checks the current password, sets the new one, then ends every other
+   * session and every x-money-confirm pass. Members and admins can use it.
+   *
+   * Send this device's `refresh_token` to keep it signed in. Without it, or
+   * with someone else's, every session ends. An access token already given
+   * out keeps working until it expires, at most 15 minutes later.
    *
    * @route POST /auth/change-password
    * @group Authentication
@@ -348,11 +375,17 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * @param {Object} body - Request body
    * @param {string} body.current_password - Current password
    * @param {string} body.new_password - New password (min 8 characters)
+   * @param {string} [body.refresh_token] - The session to keep
    * @returns {Object} 200 - Success response
    * @returns {boolean} 200.success - Always true
    * @returns {string} 200.message - Success message
-   * @returns {Error} 401 - Current password is incorrect
-   * @returns {Error} 400 - New password doesn't meet requirements
+   * @returns {Error} 400 - `password_not_accepted`
+   * @returns {Error} 401 - `not_signed_in`
+   * @returns {Error} 403 - `wrong_password` or `account_closed`
+   * @returns {Error} 422 - `same_password` or `invalid_input`
+   * @returns {Error} 429 - `too_many_attempts`
+   * @returns {Error} 500 - `sessions_not_ended` (the password did change) or `server_error`
+   * @returns {Error} 502 - `auth_unavailable`
    *
    * @example
    * ```typescript
@@ -361,7 +394,8 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    * Authorization: Bearer <token>
    * {
    *   "current_password": "oldpassword123",
-   *   "new_password": "newpassword123"
+   *   "new_password": "newpassword123",
+   *   "refresh_token": "xxx"
    * }
    *
    * // Success Response
@@ -373,19 +407,62 @@ export const authRoutes = new Elysia({ prefix: "/auth" })
    */
   .post(
     "/change-password",
-    async ({ body, set, user }) => {
+    async ({ body, set, user, isAdmin }) => {
       try {
         await changePassword(user!.email, body.current_password, body.new_password);
       } catch (err) {
-        set.status = err instanceof AuthError ? err.status : 400;
-        throw new Error(err instanceof AuthError ? err.message : "Could not change password");
+        if (!(err instanceof AuthError)) throw err;
+        set.status = err.status;
+        return { error: err.message, reason: err.code };
+      }
+
+      try {
+        await sql.begin(async (tx) => {
+          const ended = await signOutAllSessions(user!.id, body.refresh_token, tx);
+          await tx`DELETE FROM money_confirmations WHERE user_id = ${user!.id}`;
+          await writeAuditLog(
+            {
+              actor_id: user!.id,
+              action: "change_password",
+              entity: isAdmin ? "admin_profiles" : "profiles",
+              entity_id: user!.id,
+              metadata: { sessions_ended: ended.length },
+            },
+            tx,
+          );
+        });
+      } catch (err) {
+        console.error(`[ChangePassword] Changed for ${user!.id}, sessions not ended:`, err);
+        set.status = 500;
+        return {
+          error:
+            "Your password was changed, but your other devices could not be signed out. Sign out to end every session.",
+          reason: "sessions_not_ended",
+        };
+      }
+
+      // Notifications belong to a member profile, which most admins do not have.
+      try {
+        const [profile] = await sql`SELECT 1 FROM profiles WHERE id = ${user!.id}`;
+        if (profile) {
+          await NotificationService.getInstance().notify({
+            userIds: [user!.id],
+            type: "security",
+            title: "Your password was changed",
+            body: "If you did not do this, call the office now.",
+            data: { event: "password_changed", member_id: user!.id },
+          });
+        }
+      } catch (err) {
+        console.error(`[ChangePassword] Could not notify ${user!.id}:`, err);
       }
       return { success: true, message: "Password changed successfully" };
     },
     {
       body: t.Object({
-        current_password: t.String({ minLength: 8 }),
+        current_password: t.String({ minLength: 1 }),
         new_password: t.String({ minLength: 8 }),
+        refresh_token: t.Optional(t.String()),
       }),
     },
   )
